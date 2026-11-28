@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- `claudep shim install` writes a `claude` shim to `~/.local/share/claudep/bin/claude`. Put that directory ahead of the real `claude` on PATH and a bare `claude --resume <id>`, as Orca types when it restores panes after a reboot, runs as `claudep run <profile> -- <args>` under the profile that started the session. Everything else, and anything with `CLAUDE_CONFIG_DIR` set, execs the next `claude` on PATH unchanged. Install seeds the records from every profile's `history.jsonl`. It is a POSIX `sh` script and is not written on Windows.
+- `claudep <name>`, `run`, `handoff` and alias commands record the profile of every session in `~/.local/state/claudep/sessions/<id>.json`, at launch for `--resume` and `--session-id` and from a SessionStart hook they add to their `--settings`.
+- `claudep which <session-id> [--json|--name]` prints the profile a session belongs to and why: `record`, `history` or `none`.
+
+### Changed
+
+- **Breaking:** `which`, `shim` and `hook` are reserved words and cannot be profile names.
+- claudep skips `~/.local/share/claudep/bin` when it looks for `claude`, in `run`, `doctor` and everywhere else.
+
 ## [0.9.0] - 2026-11-13
 
 ### Added

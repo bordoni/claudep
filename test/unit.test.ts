@@ -87,6 +87,7 @@ import {
   STOP_FAILURES,
   samePath,
   secureStorageOverride,
+  sessionStartHooks,
   settingsEnvConfigDir,
   settingsKeyDiff,
   shareFixCommand,
@@ -1536,10 +1537,13 @@ describe("StopFailure markers", () => {
   test("runSettings adds the hooks after the overlay's own StopFailure hooks and leaves a broken hooks value alone", () => {
     const own = { matcher: "x", hooks: [{ type: "command", command: "mine" }] };
     const ours = stopFailureHooks("/f", "linux");
-    expect(runSettings(undefined, { hooks: { StopFailure: [own], Stop: [] } }, ours)).toEqual({
-      hooks: { Stop: [], StopFailure: [own, ...ours] },
+    const start = sessionStartHooks("/bun", "/c.ts", "linux");
+    expect(
+      runSettings(undefined, { hooks: { StopFailure: [own], Stop: [] } }, { StopFailure: ours, SessionStart: start }),
+    ).toEqual({
+      hooks: { Stop: [], StopFailure: [own, ...ours], SessionStart: start },
     });
-    expect(runSettings(undefined, { hooks: "nope" }, ours)).toEqual({ hooks: "nope" });
+    expect(runSettings(undefined, { hooks: "nope" }, { StopFailure: ours })).toEqual({ hooks: "nope" });
     expect(runSettings(undefined, {})).toBeUndefined();
   });
 });

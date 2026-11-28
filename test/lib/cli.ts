@@ -66,6 +66,11 @@ function setEnv(env: Record<string, string | undefined>, name: string, value: st
 }
 
 export async function runCli(args: string[], opts: RunOptions): Promise<CliResult> {
+  return runCommand([process.execPath, SCRIPT, ...args], opts);
+}
+
+/** Runs any command with the same sandboxed environment as runCli. */
+export async function runCommand(cmd: string[], opts: RunOptions): Promise<CliResult> {
   const bin = opts.bin ?? fakeBin(opts.home);
   const env: Record<string, string | undefined> = { ...process.env };
   setEnv(env, "HOME", opts.home);
@@ -77,7 +82,7 @@ export async function runCli(args: string[], opts: RunOptions): Promise<CliResul
   setEnv(env, "CLAUDE_PROFILES_DIR", undefined);
   for (const [k, v] of Object.entries(opts.env ?? {})) setEnv(env, k, v);
 
-  const proc = Bun.spawn([process.execPath, SCRIPT, ...args], {
+  const proc = Bun.spawn(cmd, {
     env: env as Record<string, string>,
     cwd: opts.cwd ?? opts.home,
     stdin: opts.stdin === undefined ? "ignore" : new Blob([opts.stdin]),
