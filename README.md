@@ -265,17 +265,17 @@ claudep handoff work -- -p "go on"      # anything after -- goes to claude
 
 Tools that restore terminals after a reboot, such as Orca, type a bare `claude --resume <id>` and drop the `claudep run <name>` the session started under. Because `projects/` is shared the resume works, but under the default account. Two pieces put it back:
 
-- `claudep <name>`, `run`, `handoff` and alias commands record which profile each session runs under in `~/.local/state/claudep/sessions.json`: at launch when the id is known (`--resume`, `--session-id`), and from a SessionStart hook in the `--settings` they pass, which fires on startup, resume, `/clear` and compaction. Nothing is written to `~/.claude`.
-- `claudep shim install` writes a `claude` shim to `~/.local/share/claudep/bin/claude` and seeds the records from every profile's `history.jsonl`. Put that directory ahead of the real `claude` on PATH.
+- `claudep <name>`, `run`, `handoff` and alias commands record which profile each session runs under in `~/.local/state/claudep/sessions/<id>.json`: at launch when the id is known (`--resume`, `--session-id`), and from a SessionStart hook in the `--settings` they pass, which fires on startup, resume, `/clear` and compaction. Nothing is written to `~/.claude`.
+- `claudep shim install` writes a `claude` shim to `~/.local/share/claudep/bin/claude` and seeds the records from every profile's `history.jsonl`. Put that directory ahead of the real `claude` on PATH. The shim is `sh`, so `shim install` refuses on Windows.
 
 ```sh
 claudep shim install                    # idempotent; refuses a file it did not write
-claudep which <session-id>              # c1 (recorded 2026-11-27T14:02:11Z in ~/nx/clippy)
+claudep which <session-id>              # c1 (recorded 2026-11-27T14:02:11Z in ~/src/app)
 claudep which --name <session-id>       # c1, or default
 claudep which --json <session-id>       # {sessionId, profile, via, at, cwd, configDir}
 ```
 
-The shim is plain `sh`. With `CLAUDE_CONFIG_DIR` set, or without `--resume <id>`, `-r <id>` or `--resume=<id>`, it execs the next `claude` on PATH that is not itself, so `--continue`, `-p`, `update` and every routine start as before, with stdin, signals and the exit code untouched. For a bare resume it asks claudep for the profile: a recorded named profile first, then the profile whose `history.jsonl` has the session's earliest prompt. A named profile always wins over default, and a profile that no longer exists is skipped. When it finds one it execs `claudep run <profile> -- <the same args>`; otherwise it passes through. A session first recorded under a named profile keeps it, so a resume that ran under the wrong account cannot overwrite it. claudep itself skips the shim when it looks for `claude`, so `claudep run default -- --resume <id>` stays on default.
+The shim is plain `sh`. With `CLAUDE_CONFIG_DIR` set, or without `--resume <id>`, `-r <id>` or `--resume=<id>`, it execs the next `claude` on PATH after itself, so `--continue`, `-p`, `update` and every routine start as before, with stdin, signals and the exit code untouched. For a bare resume it asks claudep for the profile: a recorded named profile first, then the profile whose `history.jsonl` has the session's earliest prompt. A named profile always wins over default, and a profile that no longer exists is skipped. When it finds one it execs `claudep run <profile> -- <the same args>`; otherwise it passes through, with a line on stderr when claudep could not answer (a moved install: run `claudep shim install` again). A session first recorded under a named profile keeps it, so a resume that ran under the wrong account cannot overwrite it. claudep itself skips the shim when it looks for `claude`, so `claudep run default -- --resume <id>` stays on default.
 
 ## Exit codes
 

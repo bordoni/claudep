@@ -52,7 +52,7 @@ claudep doctor                      # symlink, keychain and classification check
 ## Never
 
 1. **Never add a runtime dependency.** Users install one file. Dev-only tooling is fine and lives in `devDependencies`. Prefer `Bun.*` APIs; use `node:*` only where bun has no equivalent (symlinks, lstat).
-2. **Never write Python** or shell-heavy helpers. Scripts and tooling are bun + TypeScript. Two-line `#!/bin/sh` shims that only `exec` something, and their `.cmd` twin on Windows, are fine.
+2. **Never write Python** or shell-heavy helpers. Scripts and tooling are bun + TypeScript. Two-line `#!/bin/sh` shims that only `exec` something, and their `.cmd` twin on Windows, are fine. The one exception is the generated `claude` shim (`claudeShim()`), which must stay builtins and `exec` because it sits in front of every `claude`; see `.ref/design-decisions.md`.
 3. **Never print, log, or store credential material.** Keychain checks use `security find-generic-password` for its exit code only, with stdout and stderr discarded.
 4. **Never overwrite a real file or directory inside a profile.** `link()` refuses and reports; keep that behaviour.
 5. **Never touch `~/.claude` from `rm`** or any other command. `rm` unlinks symlinks inside the profile dir and refuses paths outside the profiles root.
