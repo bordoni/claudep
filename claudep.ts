@@ -26,6 +26,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
   statSync,
@@ -466,6 +467,9 @@ export const COMMANDS: readonly Command[] = [
   },
   { name: "ps", desc: "live Claude Code sessions in every profile", arg: "profile", flags: ["--json", "--stale"] },
   { name: "handoff", desc: "resume this directory's latest session under another profile", arg: "profile" },
+  { name: "which", desc: "the profile a session belongs to, and why", flags: ["--json", "--name"] },
+  { name: "shim", desc: "install the claude shim that resumes a session under its own profile", arg: ["install"] },
+  { name: "hook", desc: "record a session from Claude Code's SessionStart hook", hidden: true },
   { name: "statusline", desc: "print the profile and its usage from the statusline JSON on stdin" },
   {
     name: "usage",
@@ -1384,12 +1388,25 @@ export type FindDeps = {
   which: (name: string) => string | null;
 };
 
-export const defaultFindDeps = (): FindDeps => ({
-  platform: process.platform,
-  pathVar: process.env.PATH ?? "",
-  exists: existsSync,
-  which: (name) => Bun.which(name),
-});
+/** PATH without claudep's own claude shim, so claudep never launches itself
+ *  and never sees the shim as a second install. */
+export const defaultFindDeps = (): FindDeps => {
+  const pathVar = withoutDir(process.env.PATH ?? "", shimDir(homeDir()));
+  return {
+    platform: process.platform,
+    pathVar,
+    exists: existsSync,
+    which: (name) => Bun.which(name, { PATH: pathVar }),
+  };
+};
+
+/** `pathVar` with every entry that names `dir` removed. */
+export function withoutDir(pathVar: string, dir: string, platform: NodeJS.Platform = process.platform): string {
+  const P = pathApi(platform);
+  return splitPathVar(pathVar, platform)
+    .filter((d) => !samePath(P.resolve(d), P.resolve(dir), platform))
+    .join(P.delimiter);
+}
 
 /** Locate claude. POSIX asks which(). Windows walks PATH one directory at a
  *  time so the first directory wins even when a later one has claude.exe,
@@ -2354,9 +2371,10 @@ async function cmdRun(L: Layout, args: string[]): Promise<never> {
   if (name === "default" || name === "base") {
     if (L.emptyConfigDir) die(EMPTY_CONFIG_DIR_MESSAGE, EXIT.config);
     warnSecureStorage(L, L.base, name);
+    recordLaunch(L, "default", L.base, rest);
     if (passesSettings(rest)) return execClaude(L, undefined, rest);
     const userArgs = [...rest];
-    const settings = runSettings(undefined, {}, stopFailureHooks(failurePath(L, "default"), L.platform));
+    const settings = runSettings(undefined, {}, runHooks(L, "default"));
     if (settings) rest.unshift("--settings", JSON.stringify(settings));
     return execClaude(L, undefined, rest, "default", userArgs);
   }
@@ -2376,6 +2394,7 @@ async function cmdRun(L: Layout, args: string[]): Promise<never> {
       `${join(dir, SETTINGS_FILE)}: ${overlay.error}. Fix it, or: claudep settings ${name} --unset <key>`,
       EXIT.config,
     );
+  recordLaunch(L, name, dir, rest);
   if (passesSettings(rest)) {
     if (Object.keys(overlay.settings).length)
       console.error(`claudep: you passed --settings, so ${join(dir, SETTINGS_FILE)} is not applied`);
@@ -2385,7 +2404,7 @@ async function cmdRun(L: Layout, args: string[]): Promise<never> {
   const settings = runSettings(
     memoryDirOverride(dir, process.cwd(), rest, process.env, L.platform),
     overlay.settings,
-    stopFailureHooks(failurePath(L, name), L.platform),
+    runHooks(L, name),
   );
   if (settings) rest.unshift("--settings", JSON.stringify(settings));
   return execClaude(L, dir, rest, name, userArgs);
@@ -2454,6 +2473,409 @@ async function cmdHandoff(L: Layout, args: string[]): Promise<never> {
     console.error(`claudep: handing session ${id} (last written ${mins} min ago) to "${name}" as a new forked session`);
   }
   return cmdRun(L, [name, "--", "--resume", id, "--fork-session", ...rest]);
+}
+
+// ---------------------------------------------------------------------------
+// Session records. Orca and other tools restore a pane by typing a bare
+// `claude --resume <id>`, which drops the `claudep run <name>` it started
+// under; projects/ is shared, so the resume works, under the wrong account.
+// claudep records the profile of every session it runs (at launch, and from a
+// SessionStart hook in its --settings, which fires on startup, resume, clear
+// and compact), and a `claude` shim ahead of the real one on PATH sends a bare
+// resume back through `claudep run <profile>`. Nothing is written to ~/.claude.
+// ---------------------------------------------------------------------------
+
+/** Where the session records live, outside every profile and the base. */
+export function sessionsFile(home: string, platform: NodeJS.Platform = process.platform): string {
+  return pathApi(platform).join(home, ".local", "state", "claudep", "sessions.json");
+}
+
+/** Where `claudep shim install` writes the claude shim. Other tools put this
+ *  directory on PATH, so it does not move. */
+export function shimDir(home: string, platform: NodeJS.Platform = process.platform): string {
+  return pathApi(platform).join(home, ".local", "share", "claudep", "bin");
+}
+
+/** `at` is epoch ms: when the session was last recorded, or its earliest prompt for a backfill. */
+export type SessionRecord = { profile: string; configDir: string; cwd?: string; at: number; source?: string };
+export type SessionRecords = Record<string, SessionRecord>;
+
+/** The newest records kept; about 200 bytes each. */
+export const MAX_SESSION_RECORDS = 5000;
+const SESSIONS_LOCK_STALE_MS = 10_000;
+
+export function readSessionRecords(file: string): SessionRecords {
+  try {
+    const j: unknown = JSON.parse(readFileSync(file, "utf8"));
+    return j && typeof j === "object" && !Array.isArray(j) ? (j as SessionRecords) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Adds one record. A named profile is never replaced, so a bare resume that
+ *  ran under the base cannot undo where a session started; a base record gives
+ *  way to a named one. */
+export function mergeSession(records: SessionRecords, id: string, rec: SessionRecord): void {
+  const old = records[id];
+  records[id] =
+    old && typeof old.profile === "string" && (old.profile !== "default" || rec.profile === "default")
+      ? { ...old, at: Math.max(old.at || 0, rec.at) }
+      : rec;
+}
+
+/** Drops the oldest records past `max`. */
+export function pruneSessions(records: SessionRecords, max: number = MAX_SESSION_RECORDS): void {
+  const ids = Object.keys(records);
+  if (ids.length <= max) return;
+  ids.sort((a, b) => (records[b]?.at ?? 0) - (records[a]?.at ?? 0));
+  for (const id of ids.slice(max)) delete records[id];
+}
+
+/** Read, change and write the records under a mkdir lock, through a temp file
+ *  and a rename, so concurrent sessions never lose each other's record and a
+ *  reader never sees half a file. False when the lock stayed busy for `waitMs`. */
+export function updateSessions(file: string, change: (records: SessionRecords) => void, waitMs = 3_000): boolean {
+  const lock = `${file}.lock`;
+  const start = Date.now();
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+  } catch {
+    return false;
+  }
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    }
+    // shortcut: two waiters can both clear the same stale lock; it only happens after a crash held it for 10 s.
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > SESSIONS_LOCK_STALE_MS) rmSync(lock, { recursive: true, force: true });
+    } catch {}
+    if (Date.now() - start > waitMs) return false;
+    Bun.sleepSync(2 + Math.random() * 8);
+  }
+  try {
+    const records = readSessionRecords(file);
+    change(records);
+    pruneSessions(records);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(records)}\n`);
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+/** Earliest prompt per session in a history.jsonl, which Claude Code keeps per
+ *  config dir. With `only`, just that session, without parsing other lines. */
+export function historySessions(file: string, only?: string): Map<string, { at: number; cwd?: string }> {
+  const out = new Map<string, { at: number; cwd?: string }>();
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return out;
+  }
+  for (const line of text.split("\n")) {
+    if (!line.includes(only ?? '"sessionId"')) continue;
+    try {
+      const j = JSON.parse(line) as { sessionId?: unknown; timestamp?: unknown; project?: unknown };
+      if (typeof j.sessionId !== "string" || typeof j.timestamp !== "number") continue;
+      if (only !== undefined && j.sessionId !== only) continue;
+      const old = out.get(j.sessionId);
+      if (old === undefined || j.timestamp < old.at)
+        out.set(j.sessionId, { at: j.timestamp, ...(typeof j.project === "string" ? { cwd: j.project } : {}) });
+    } catch {}
+  }
+  return out;
+}
+
+export type ProfileHistory = { profile: string; first: Map<string, { at: number; cwd?: string }> };
+
+export type ResolvedSession = {
+  profile: string;
+  via: "record" | "history" | "none";
+  at?: number;
+  cwd?: string;
+  configDir?: string;
+};
+
+/** The profile a session belongs to. A record of a named profile wins; then
+ *  the named profile whose history.jsonl has the session's earliest prompt;
+ *  then a record or history of the base. A profile that no longer exists is
+ *  skipped. Unknown means the base. */
+export function resolveSession(
+  id: string,
+  records: SessionRecords,
+  histories: readonly ProfileHistory[],
+  exists: (name: string) => boolean,
+): ResolvedSession {
+  const rec = records[id];
+  const valid =
+    rec !== undefined && typeof rec.profile === "string" && (rec.profile === "default" || exists(rec.profile));
+  const fromRecord = (): ResolvedSession => ({
+    profile: rec?.profile as string,
+    via: "record",
+    at: rec?.at,
+    ...(rec?.cwd ? { cwd: rec.cwd } : {}),
+    ...(rec?.configDir ? { configDir: rec.configDir } : {}),
+  });
+  if (valid && rec.profile !== "default") return fromRecord();
+  let best: ResolvedSession | undefined;
+  for (const h of histories) {
+    const hit = h.first.get(id);
+    if (!hit || h.profile === "default" || !exists(h.profile)) continue;
+    if (!best || hit.at < (best.at ?? 0)) best = { profile: h.profile, via: "history", ...hit };
+  }
+  if (best) return best;
+  if (valid) return fromRecord();
+  const base = histories.find((h) => h.profile === "default")?.first.get(id);
+  return base ? { profile: "default", via: "history", ...base } : { profile: "default", via: "none" };
+}
+
+/** The value of the first of `names` in claude args, as `--flag value` or
+ *  `--flag=value`. Nothing after `--` counts. */
+export function flagValue(args: readonly string[], names: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === "--") return undefined;
+    for (const n of names) {
+      if (a === n) return args[i + 1];
+      if (n.startsWith("--") && a.startsWith(`${n}=`)) return a.slice(n.length + 1);
+    }
+  }
+  return undefined;
+}
+
+/** The session id claude args resume: `--resume <id>`, `-r <id>`, `--resume=<id>`.
+ *  A bare --resume (the picker) or a search term is not one. */
+export function resumeId(args: readonly string[]): string | undefined {
+  const v = flagValue(args, ["--resume", "-r"]);
+  return v !== undefined && SESSION_ID_RE.test(v) ? v.toLowerCase() : undefined;
+}
+
+/** The session id a launch is known to run under before claude starts: its
+ *  --session-id, or the one it resumes unless --fork-session gives it a new id. */
+export function launchSessionId(args: readonly string[]): string | undefined {
+  const own = flagValue(args, ["--session-id"]);
+  if (own !== undefined && SESSION_ID_RE.test(own)) return own.toLowerCase();
+  const end = args.indexOf("--");
+  if ((end < 0 ? args : args.slice(0, end)).includes("--fork-session")) return undefined;
+  return resumeId(args);
+}
+
+/** Records the session a launch names, so it is known even when the caller
+ *  passed its own --settings and claudep's SessionStart hook does not run. */
+function recordLaunch(L: Layout, name: string, dir: string, args: readonly string[]): void {
+  const id = launchSessionId(args);
+  if (id === undefined) return;
+  updateSessions(sessionsFile(L.home, L.platform), (r) =>
+    mergeSession(r, id, { profile: name, configDir: dir, cwd: process.cwd(), at: Date.now(), source: "launch" }),
+  );
+}
+
+/** claudep's SessionStart hook: one entry with no matcher, so it fires for
+ *  every source. It runs this same claudep with the same bun. */
+export function sessionStartHooks(
+  bun: string,
+  self: string,
+  platform: NodeJS.Platform = process.platform,
+): JsonObject[] {
+  return [
+    {
+      hooks: [
+        {
+          type: "command",
+          command: `${shQuote(bun, platform)} ${shQuote(self, platform)} hook session-start`,
+          timeout: 10,
+        },
+      ],
+    },
+  ];
+}
+
+/** Every hook `run` adds for a profile. */
+function runHooks(L: Layout, name: string): Record<string, JsonObject[]> {
+  return {
+    StopFailure: stopFailureHooks(failurePath(L, name), L.platform),
+    SessionStart: sessionStartHooks(process.execPath, realpathSync(Bun.main), L.platform),
+  };
+}
+
+/** `claudep hook session-start`: reads the hook JSON on stdin and records the
+ *  session under the profile in CLAUDE_CONFIG_DIR. Prints nothing, because
+ *  SessionStart output goes into the session's context, and never fails it. */
+async function cmdHook(L: Layout, args: string[]): Promise<void> {
+  if (args[0] !== "session-start") die("usage: claudep hook session-start < hook.json", EXIT.usage);
+  let input: { session_id?: unknown; cwd?: unknown; source?: unknown };
+  try {
+    input = JSON.parse(await Bun.stdin.text());
+  } catch {
+    return;
+  }
+  const id = typeof input.session_id === "string" ? input.session_id.toLowerCase() : "";
+  if (!SESSION_ID_RE.test(id)) return;
+  const profile = L.managed ? L.activeProfile : "default";
+  if (profile === undefined) return;
+  const configDir =
+    L.managed && L.callerConfigDir !== undefined ? canon(L.callerConfigDir, L.home, L.platform) : L.base;
+  updateSessions(sessionsFile(L.home, L.platform), (r) =>
+    mergeSession(r, id, {
+      profile,
+      configDir,
+      cwd: typeof input.cwd === "string" ? input.cwd : process.cwd(),
+      at: Date.now(),
+      ...(typeof input.source === "string" ? { source: input.source } : {}),
+    }),
+  );
+}
+
+/** The base's and every profile's history, for the resolver and the backfill. */
+function sessionHistories(L: Layout, only?: string): ProfileHistory[] {
+  return [
+    { profile: "default", first: historySessions(join(L.base, "history.jsonl"), only) },
+    ...listProfileNames(L).map((n) => ({
+      profile: n,
+      first: historySessions(join(profileDir(L, n), "history.jsonl"), only),
+    })),
+  ];
+}
+
+function resolveFor(L: Layout, id: string): ResolvedSession {
+  return resolveSession(id, readSessionRecords(sessionsFile(L.home, L.platform)), sessionHistories(L, id), (n) =>
+    profileExists(L, n),
+  );
+}
+
+/** Seeds the records from every history.jsonl: earliest prompt first, so
+ *  mergeSession keeps the profile that saw the session first. Returns how many
+ *  sessions it added. */
+export function backfillSessions(
+  file: string,
+  histories: readonly ProfileHistory[],
+  dirOf: (name: string) => string,
+): number {
+  const all = histories.flatMap((h) => [...h.first].map(([id, hit]) => ({ id, profile: h.profile, ...hit })));
+  all.sort((a, b) => a.at - b.at);
+  let added = 0;
+  updateSessions(file, (r) => {
+    const before = new Set(Object.keys(r));
+    for (const e of all)
+      mergeSession(r, e.id, {
+        profile: e.profile,
+        configDir: dirOf(e.profile),
+        at: e.at,
+        source: "history",
+        ...(e.cwd ? { cwd: e.cwd } : {}),
+      });
+    added = Object.keys(r).filter((id) => !before.has(id)).length;
+  });
+  return added;
+}
+
+const CLAUDE_SHIM_MARKER = "generated by claudep shim";
+
+/** The claude shim. Pure sh builtins on the passthrough path: it finds the
+ *  next claude on PATH that is not itself and execs it. Only a bare resume
+ *  (no CLAUDE_CONFIG_DIR) asks claudep, which prints a named profile or nothing. */
+export function claudeShim(bun: string, self: string): string {
+  const q = (p: string) => shQuote(p, "linux");
+  return `#!/bin/sh
+# ${CLAUDE_SHIM_MARKER}. A bare \`claude --resume <id>\` runs under the profile
+# that started the session; everything else execs the next claude on PATH.
+set -f
+real=
+IFS=:
+for d in $PATH; do
+  [ -n "$d" ] || continue
+  [ "$d/claude" -ef "$0" ] && continue
+  if [ -f "$d/claude" ] && [ -x "$d/claude" ]; then real=$d/claude; break; fi
+done
+unset IFS
+set +f
+if [ -z "$real" ]; then echo "claude: no claude on PATH besides the claudep shim ($0)" >&2; exit 127; fi
+if [ -z "\${CLAUDE_CONFIG_DIR+x}" ]; then
+  for a in "$@"; do
+    case $a in
+    --resume | -r | --resume=*)
+      p=$(${q(bun)} ${q(self)} shim resolve -- "$@" 2>/dev/null)
+      [ -n "$p" ] && exec ${q(bun)} ${q(self)} run "$p" -- "$@"
+      break ;;
+    esac
+  done
+fi
+exec "$real" "$@"
+`;
+}
+
+/** `claudep shim install` writes the shim and seeds the records from history;
+ *  `claudep shim resolve -- <claude args>` is what the shim asks. */
+async function cmdShim(L: Layout, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (sub === "resolve") {
+    const id = resumeId(rest[0] === "--" ? rest.slice(1) : rest);
+    if (id === undefined) return;
+    const r = resolveFor(L, id);
+    if (r.profile !== "default") console.log(r.profile);
+    return;
+  }
+  if (sub !== "install" || rest.length) die("usage: claudep shim install", EXIT.usage);
+  // shortcut: the shim is sh, so Windows outside Git Bash has no use for it; add a .cmd twin if someone needs it.
+  if (L.platform === "win32") die("the claude shim is a POSIX sh script and is not written on Windows", EXIT.usage);
+  const dir = shimDir(L.home, L.platform);
+  const dest = join(dir, "claude");
+  const text = claudeShim(process.execPath, realpathSync(Bun.main));
+  let current: string | undefined;
+  try {
+    const st = lstatSync(dest);
+    if (!st.isFile()) die(`${dest} exists and is not claudep's shim. Not overwriting; remove it first`);
+    current = readFileSync(dest, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (current !== undefined && !current.includes(CLAUDE_SHIM_MARKER))
+    die(`${dest} exists and is not claudep's shim. Not overwriting; remove it first`);
+  if (current === text) console.log(`${c.dim("·")} shim ${c.dim(`already installed (${dest})`)}`);
+  else {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(dest, text);
+    chmodSync(dest, 0o755);
+    ok(`shim ${current === undefined ? "installed" : "rewritten"}: ${dest}`);
+  }
+  const file = sessionsFile(L.home, L.platform);
+  const added = backfillSessions(file, sessionHistories(L), (n) => (n === "default" ? L.base : profileDir(L, n)));
+  ok(`recorded ${added} session${added === 1 ? "" : "s"} from history.jsonl in ${shortHome(file, L.home, L.platform)}`);
+  const real = findClaude();
+  if (!onPath(dir, undefined, L.platform))
+    warn(
+      `${shortHome(dir, L.home, L.platform)} is not on PATH. Put it ahead of ${real ? dirname(real.bin) : "the real claude"}`,
+    );
+}
+
+/** `claudep which <session-id>`: the profile a bare resume of it would get, and why. */
+function cmdWhich(L: Layout, args: string[]): void {
+  const f = parseFlags(args, ...flagSpec("which"));
+  const id = f.rest[0]?.toLowerCase();
+  if (!id || f.rest.length > 1 || !SESSION_ID_RE.test(id))
+    die("usage: claudep which <session-id> [--json|--name]", EXIT.usage);
+  const r = resolveFor(L, id);
+  if (f.bools.has("--json")) return void console.log(JSON.stringify({ sessionId: id, ...r }, null, 2));
+  if (f.bools.has("--name")) return void console.log(r.profile);
+  const when = r.at ? new Date(r.at).toISOString().replace(/\.\d+Z$/, "Z") : "";
+  const where = r.cwd ? ` in ${shortHome(r.cwd, L.home, L.platform)}` : "";
+  const why =
+    r.via === "record"
+      ? `recorded ${when}${where}`
+      : r.via === "history"
+        ? `earliest prompt in its history.jsonl, ${when}${where}`
+        : "no record and no history; a bare resume runs under default";
+  console.log(`${r.profile} ${c.dim(`(${why})`)}`);
 }
 
 export type Row = { name: string; dir: string; status: AuthStatus; failure?: Failure };
@@ -2731,20 +3153,23 @@ export function readProfileSettings(dir: string): { settings: JsonObject; error?
 }
 
 /** The --settings value `run` passes: the auto-memory path, then the profile's
- *  overlay, which wins, then claudep's StopFailure hooks added to any the
- *  overlay has. Flag-settings hooks run alongside the user's own (checked on 2.1.322). */
+ *  overlay, which wins, then claudep's hooks (StopFailure, SessionStart) added
+ *  to any the overlay has. Flag-settings hooks run alongside the user's own (checked on 2.1.322). */
 export function runSettings(
   memoryDir: string | undefined,
   overlay: JsonObject,
-  stopFailureHooks?: readonly JsonObject[],
+  claudepHooks: Readonly<Record<string, readonly JsonObject[]>> = {},
 ): JsonObject | undefined {
   const out: JsonObject = { ...(memoryDir === undefined ? {} : { autoMemoryDirectory: memoryDir }), ...overlay };
   const own = overlay.hooks;
   const ownIsObject = own !== undefined && own !== null && typeof own === "object" && !Array.isArray(own);
-  if (stopFailureHooks?.length && (own === undefined || ownIsObject)) {
+  const events = Object.entries(claudepHooks).filter(([, list]) => list.length);
+  if (events.length && (own === undefined || ownIsObject)) {
     const hooks: JsonObject = ownIsObject ? { ...(own as JsonObject) } : {};
-    const prior = Array.isArray(hooks.StopFailure) ? (hooks.StopFailure as unknown[]) : [];
-    hooks.StopFailure = [...prior, ...stopFailureHooks];
+    for (const [event, list] of events) {
+      const prior = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
+      hooks[event] = [...prior, ...list];
+    }
     out.hooks = hooks;
   }
   return Object.keys(out).length ? out : undefined;
@@ -4924,6 +5349,9 @@ ${c.bold("USAGE")}
                                        (values are JSON or a string); --unset key…, --json
   claudep handoff <name> [session-id]  resume this directory's latest session under <name>, as a fork;
                                        arguments after -- go to claude
+  claudep which <session-id> [--json|--name]   the profile a session belongs to: recorded, from history, or none
+  claudep shim install                 write ~/.local/share/claudep/bin/claude, which resumes a bare
+                                       claude --resume <id> under the session's own profile
   claudep usage [name…] [--json]       five-hour and weekly usage per profile; live from claude -p /usage on
                                        Claude Code 2.1.301+, else last seen (--live asks, --cached never does)
   claudep statusline                   pipe the statusline JSON in: prints "work · 5h 23% · 7d 41%" and
@@ -5060,6 +5488,12 @@ export async function main(argv: string[]): Promise<void> {
       return cmdAlias(L, args);
     case "handoff":
       return cmdHandoff(L, args);
+    case "which":
+      return cmdWhich(L, args);
+    case "shim":
+      return cmdShim(L, args);
+    case "hook":
+      return cmdHook(L, args);
     case "ps":
       return cmdPs(L, args);
     case "mcp":

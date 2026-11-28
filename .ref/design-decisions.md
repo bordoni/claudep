@@ -197,6 +197,16 @@ This reverses the "Not built" line on per-profile `settings.json` overrides, whi
 
 Cost: only `run` and alias commands apply it. The hook and `claudep env` set variables, and plain `claude` cannot be handed a flag. `settings` became a reserved word.
 
+## 2026-11-28: Session records and the `claude` shim
+
+After a hard reboot Orca restored every pane by typing a bare `claude … --resume <id>`, so every session came back under the base account. Orca has one global account choice, not one per pane, and its own log of config dirs is overwritten, so the fix lives here.
+
+- **Where the record comes from.** claudep already passes `--settings` on every run, so the SessionStart hook goes there, next to the StopFailure hooks. It fires on every source (startup, resume, clear, compact) and needs no write to the shared `settings.json`, which Orca rewrites and which `~/.claude` rules keep claudep out of. `run` also records at launch when the id is already known (`--resume` without `--fork-session`, `--session-id`), which covers a caller that passes its own `--settings`. A plain `claude` outside claudep is not recorded; it is the base either way, and the base history is read as a fallback.
+- **First named profile wins.** A bare resume that went to the base must not overwrite where the session started. Backfill feeds the histories in order of earliest prompt for the same reason.
+- **One JSON file, a mkdir lock, a rename.** Hooks from concurrent sessions read-modify-write under `sessions.json.lock`; readers (the shim) never lock because the rename is atomic. Capped at `MAX_SESSION_RECORDS`, oldest dropped.
+- **The shim is sh, and only a resume pays for bun.** The passthrough is builtins and an `exec`, so TTY, signals and exit codes are the real claude's. A resume runs `claudep shim resolve` once, then `exec claudep run <profile>`, so the profile gets exactly the env and settings a normal launch gives it. claudep skips the shim directory when it looks for `claude`; otherwise `claudep run default -- --resume <id>` would be sent back to the recorded profile.
+- **Not built:** a Windows `.cmd` shim, and a `doctor` check for the shim's place on PATH.
+
 ## Not built, on purpose
 
 - **Auto-migration of an existing `~/.claude` login into a named profile.** Would touch the base, which is the one thing claudep promises not to do.

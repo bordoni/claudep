@@ -23,6 +23,7 @@ import {
   keychainService,
   projectSlug,
   SHELLS,
+  sessionStartHooks,
   shareFixCommand,
   stopFailureHooks,
 } from "../claudep.ts";
@@ -33,9 +34,14 @@ import { norm, rx, tilde } from "./lib/paths.ts";
 const SHARED = [...BASE_FILES, ...BASE_DIRS] as readonly string[];
 const WIN = process.platform === "win32";
 
-/** The StopFailure hooks every `run` adds to its --settings. */
+/** The StopFailure and SessionStart hooks every `run` adds to its --settings. */
 function hookSettings(profilesRoot: string, name: string): { hooks: unknown } {
-  return { hooks: { StopFailure: stopFailureHooks(join(profilesRoot, ".health", name)) } };
+  return {
+    hooks: {
+      StopFailure: stopFailureHooks(join(profilesRoot, ".health", name)),
+      SessionStart: sessionStartHooks(process.execPath, realpathSync(SCRIPT)),
+    },
+  };
 }
 
 /** The arguments `run` puts first in a profile whose projects/ is shared:
