@@ -3,7 +3,16 @@
  * `claude --resume <id>` back under the profile that started the session.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { delimiter, join } from "node:path";
 import {
   backfillSessions,
@@ -124,7 +133,11 @@ describe("records", () => {
     const dir = sessionsDir(h.home);
     expect(writeSessionRecord(dir, A, rec("c1", 1))).toBe(true);
     expect(writeSessionRecord(dir, A, rec("c2", 2))).toBe(true);
-    expect(readSessionRecord(dir, A)).toEqual(rec("c1", 2));
+    expect(readSessionRecord(dir, A)).toEqual(rec("c1", 1));
+    // Keeping the owner only moves the mtime, the record's recency.
+    writeSessionRecord(dir, A, rec("default", 5000));
+    expect(readSessionRecord(dir, A)).toEqual(rec("c1", 1));
+    expect(statSync(join(dir, `${A}.json`)).mtimeMs).toBe(5000);
     expect(writeSessionRecord(dir, "../x", rec("c1", 1))).toBe(false);
     expect(readSessionRecord(dir, "../x")).toBeUndefined();
     expect(writeSessionRecord(join(h.home, ".claude.json", "nope"), A, rec("c1", 1))).toBe(false);
@@ -179,6 +192,7 @@ describe("records", () => {
     );
     expect(out).toEqual({ added: 1, failed: 0 });
     expect(readSessionRecord(dir, A)).toMatchObject({ profile: "c1", at: 20, source: "history" });
+    expect(statSync(join(dir, `${A}.json`)).mtimeMs).toBe(20);
     expect(readSessionRecord(dir, B)).toMatchObject({ profile: "c2", at: 50 });
   });
 });
@@ -326,6 +340,19 @@ describe.skipIf(WIN)("the claude shim", () => {
       env: { PATH: `${s.shim}${delimiter}${copy}${delimiter}${empty}` },
     });
     expect(copies.exitCode).toBe(127);
+    const repeated = await runCommand([join(s.shim, "claude"), "-p", "x"], {
+      home: s.h.home,
+      env: { PATH: [s.shim, copy, `${s.shim}/`, empty].join(delimiter) },
+    });
+    expect(repeated.exitCode).toBe(127);
+    expect(repeated.stderr).toContain("keeps finding copies of itself");
+    // claudep skips a copy of the shim too, so an explicit default stays default.
+    await runCli(["run", "default", "--", "--resume", A], {
+      home: s.h.home,
+      env: { FAKE_CLAUDE_LOG: s.log, PATH: [copy, s.bin].join(delimiter) },
+    });
+    expect(JSON.parse(readFileSync(s.log, "utf8").trim().split("\n").at(-1) as string).configDir).toBeNull();
+    writeFileSync(s.log, "");
     // claudep itself skips the shim dir, so `claudep run default --resume` stays on default.
     writeSessionRecord(s.records, A, rec("c2", 1, { configDir: join(s.h.profilesRoot, "c2") }));
     await runCli(["run", "default", "--", "--resume", A], {
@@ -336,7 +363,28 @@ describe.skipIf(WIN)("the claude shim", () => {
   });
 });
 
+test.if(WIN)("shim install refuses on Windows", async () => {
+  using h = fakeHome();
+  const r = await runCli(["shim", "install"], { home: h.home });
+  expect(r.exitCode).toBe(64);
+  expect(r.stderr).toContain("not written on Windows");
+});
+
 describe("recording", () => {
+  test("the hook: a usage error, and a custom base recorded as default with its dir", async () => {
+    using h = fakeHome();
+    expect((await runCli(["hook", "nope"], { home: h.home })).exitCode).toBe(64);
+    const base = join(h.home, "my-base");
+    mkdirSync(base);
+    const r = await runCli(["hook", "session-start"], {
+      home: h.home,
+      stdin: JSON.stringify({ session_id: A, cwd: "/w" }),
+      env: { CLAUDE_CONFIG_DIR: base },
+    });
+    expect(r.exitCode).toBe(0);
+    expect(readSessionRecord(sessionsDir(h.home), A)).toMatchObject({ profile: "default", configDir: base });
+  });
+
   test("the SessionStart hook records every session under its profile, concurrently", async () => {
     using h = fakeHome();
     await runCli(["init", "c1", "--no-login"], { home: h.home });

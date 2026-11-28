@@ -19,6 +19,7 @@ import {
   chmodSync,
   type Dirent,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -32,6 +33,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
@@ -1388,10 +1390,10 @@ export type FindDeps = {
   which: (name: string) => string | null;
 };
 
-/** PATH without claudep's own claude shim, so claudep never launches itself
- *  and never sees the shim as a second install. */
+/** PATH without claudep's own claude shim or a copy of it, so claudep never
+ *  launches itself and never sees the shim as a second install. */
 export const defaultFindDeps = (): FindDeps => {
-  const pathVar = withoutDir(process.env.PATH ?? "", shimDir(homeDir()));
+  const pathVar = withoutShims(withoutDir(process.env.PATH ?? "", shimDir(homeDir())));
   return {
     platform: process.platform,
     pathVar,
@@ -1399,6 +1401,24 @@ export const defaultFindDeps = (): FindDeps => {
     which: (name) => Bun.which(name, { PATH: pathVar }),
   };
 };
+
+/** `pathVar` without the entries whose `claude` is claudep's shim. */
+export function withoutShims(pathVar: string, platform: NodeJS.Platform = process.platform): string {
+  const P = pathApi(platform);
+  return splitPathVar(pathVar, platform)
+    .filter((d) => !isClaudeShim(P.join(d, "claude")))
+    .join(P.delimiter);
+}
+
+/** True when `file` is a claude shim claudep wrote, wherever it sits. */
+export function isClaudeShim(file: string): boolean {
+  try {
+    const st = statSync(file);
+    return st.isFile() && st.size < 4096 && readFileSync(file, "utf8").includes(CLAUDE_SHIM_MARKER);
+  } catch {
+    return false;
+  }
+}
 
 /** `pathVar` with every entry that names `dir` removed, by spelling or,
  *  through symlinks, by the directory it really is. */
@@ -2552,9 +2572,12 @@ export function mergeSession(
     : rec;
 }
 
-/** Merges `rec` into the session's file through a temp file and a rename. One
- *  file per session, so concurrent sessions never touch the same file and a
- *  reader never sees half of one. False when it could not be written. */
+/** Merges `rec` into the session's file, whose mtime is the record's `at`.
+ *  One file per session, so sessions never touch each other's file. A record
+ *  that keeps its owner is only touched, so it never replaces what a
+ *  concurrent writer just wrote; a new one is created with link(), which fails
+ *  when another writer got there first, and then merges again. False when it
+ *  could not be written. */
 export function writeSessionRecord(
   dir: string,
   id: string,
@@ -2564,36 +2587,54 @@ export function writeSessionRecord(
 ): boolean {
   if (!SESSION_ID_RE.test(id)) return false;
   const file = sessionPath(dir, id, platform);
-  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  // shortcut: two writers of one id at once can lose the other's merge; the only
-  // such pair is a hook racing the install backfill, and the resolver still has history.
-  try {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify(mergeSession(readSessionRecord(dir, id, platform), rec, isCurrent))}\n`);
-    renameSync(tmp, file);
-    return true;
-  } catch {
+  const secs = rec.at / 1000;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const old = readSessionRecord(dir, id, platform);
+    const next = mergeSession(old, rec, isCurrent);
+    const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
-      rmSync(tmp, { force: true });
-    } catch {}
-    return false;
+      if (old && next.profile === old.profile && next.configDir === old.configDir) {
+        if (statSync(file).mtimeMs < rec.at) utimesSync(file, secs, secs);
+        return true;
+      }
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, `${JSON.stringify(next)}\n`);
+      utimesSync(tmp, secs, secs);
+      // shortcut: two writers replacing the same default or stale record race; the later named owner wins.
+      if (existsSync(file)) renameSync(tmp, file);
+      else linkSync(tmp, file);
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    } finally {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {}
+    }
   }
+  return false;
 }
 
-/** Deletes the oldest records past `max`, by mtime. Two pruners at once only
- *  delete the same files twice. */
+/** Deletes the oldest records past `max`, by mtime, which is each record's
+ *  last `at`. Two pruners at once only delete the same files twice. */
 export function pruneSessions(
   dir: string,
   max: number = MAX_SESSION_RECORDS,
   platform: NodeJS.Platform = process.platform,
 ): void {
   const P = pathApi(platform);
-  let names: string[];
+  let all: string[];
   try {
-    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+    all = readdirSync(dir);
   } catch {
     return;
   }
+  // A temp file a crashed writer left behind.
+  for (const n of all.filter((x) => x.endsWith(".tmp")))
+    try {
+      if (Date.now() - statSync(P.join(dir, n)).mtimeMs > 60_000) rmSync(P.join(dir, n), { force: true });
+    } catch {}
+  const names = all.filter((n) => n.endsWith(".json"));
   if (names.length <= max) return;
   const aged = names.map((n) => {
     try {
@@ -2836,7 +2877,8 @@ export function resolveFor(L: Layout, id: string): ResolvedSession {
 
 /** Seeds the records from every history.jsonl: earliest prompt first, so
  *  mergeSession keeps the profile that saw the session first, and a record
- *  already on disk keeps its profile the same way. */
+ *  already on disk keeps its profile the same way. Each record's time is its
+ *  last prompt, so a backfill never looks newer than a live session. */
 export function backfillSessions(
   dir: string,
   histories: readonly ProfileHistory[],
@@ -2860,8 +2902,9 @@ export function backfillSessions(
     );
   let added = 0;
   let failed = 0;
-  for (const [id, rec] of merged) {
-    const had = readSessionRecord(dir, id, platform) !== undefined;
+  const newest = [...merged].sort((x, y) => y[1].at - x[1].at).slice(0, MAX_SESSION_RECORDS);
+  for (const [id, rec] of newest) {
+    const had = existsSync(sessionPath(dir, id, platform));
     if (!writeSessionRecord(dir, id, rec, isCurrent, platform)) failed++;
     else if (!had) added++;
   }
@@ -2881,6 +2924,8 @@ export function claudeShim(bun: string, self: string): string {
   return `#!/bin/sh
 # ${CLAUDE_SHIM_MARKER}. A bare \`claude --resume <id>\` runs under the profile
 # that started the session; everything else execs the next claude on PATH.
+case \${CLAUDEP_SHIM_HOPS-} in [1-9] | [1-9][0-9]) hops=$((CLAUDEP_SHIM_HOPS + 1)) ;; *) hops=1 ;; esac
+if [ "$hops" -gt 32 ]; then echo "claude: the claudep shim keeps finding copies of itself on PATH ($0)" >&2; exit 127; fi
 set -f
 first= after= seen=
 IFS=:
@@ -2908,6 +2953,7 @@ if [ -z "\${CLAUDE_CONFIG_DIR+x}" ]; then
     esac
   done
 fi
+export CLAUDEP_SHIM_HOPS=$hops
 exec "$real" "$@"
 `;
 }
@@ -2943,8 +2989,11 @@ async function cmdShim(L: Layout, args: string[]): Promise<void> {
   if (current === text) console.log(`${c.dim("·")} shim ${c.dim(`already installed (${dest})`)}`);
   else {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(dest, text);
-    chmodSync(dest, 0o755);
+    // Through a rename: a pane may be starting the shim right now.
+    const tmp = `${dest}.${process.pid}.tmp`;
+    writeFileSync(tmp, text);
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, dest);
     ok(`shim ${current === undefined ? "installed" : "rewritten"}: ${dest}`);
   }
   const records = sessionsDir(L.home, L.platform);
