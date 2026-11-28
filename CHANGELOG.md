@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-11-28
+
 ### Added
 
 - `claudep shim install` writes a `claude` shim to `~/.local/share/claudep/bin/claude`. Put that directory ahead of the real `claude` on PATH and a bare `claude --resume <id>`, as Orca types when it restores panes after a reboot, runs as `claudep run <profile> -- <args>` under the profile that started the session. Everything else, and anything with `CLAUDE_CONFIG_DIR` set, execs the next `claude` on PATH unchanged. Install seeds the records from every profile's `history.jsonl`. It is a POSIX `sh` script and is not written on Windows.
@@ -224,7 +226,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Keychain isolation per config dir verified against Claude Code 2.1.259: the service name is `Claude Code-credentials-<sha256(dir)[0:8]>`.
 - Test suite with `bun test`, a sandboxed `$HOME`, a fake `claude` and `security` on PATH, and a real-shell test for the hook. CI runs typecheck, lint and tests on macOS and Linux.
 
-[Unreleased]: https://github.com/bordoni/claudep/compare/0.9.0...HEAD
+[Unreleased]: https://github.com/bordoni/claudep/compare/0.9.1...HEAD
+[0.9.1]: https://github.com/bordoni/claudep/compare/0.9.0...0.9.1
 [0.9.0]: https://github.com/bordoni/claudep/compare/0.8.0...0.9.0
 [0.8.0]: https://github.com/bordoni/claudep/compare/0.7.1...0.8.0
 [0.7.1]: https://github.com/bordoni/claudep/compare/0.7.0...0.7.1
