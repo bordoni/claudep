@@ -1405,8 +1405,8 @@ export const defaultFindDeps = (): FindDeps => {
 export function withoutDir(
   pathVar: string,
   dir: string,
-  platform: NodeJS.Platform = process.platform,
   realpath: (p: string) => string = realpathSync,
+  platform: NodeJS.Platform = process.platform,
 ): string {
   const P = pathApi(platform);
   const real = (p: string) => {
@@ -2517,7 +2517,7 @@ export type SessionRecord = { profile: string; configDir: string; cwd?: string; 
 /** The newest records kept. */
 export const MAX_SESSION_RECORDS = 5000;
 
-function sessionPath(dir: string, id: string, platform: NodeJS.Platform): string {
+export function sessionPath(dir: string, id: string, platform: NodeJS.Platform = process.platform): string {
   return pathApi(platform).join(dir, `${id}.json`);
 }
 
@@ -2527,6 +2527,7 @@ export function readSessionRecord(
   id: string,
   platform: NodeJS.Platform = process.platform,
 ): SessionRecord | undefined {
+  if (!SESSION_ID_RE.test(id)) return undefined;
   try {
     const j = JSON.parse(readFileSync(sessionPath(dir, id, platform), "utf8")) as Partial<SessionRecord> | null;
     if (!j || typeof j.profile !== "string" || typeof j.configDir !== "string" || typeof j.at !== "number")
@@ -2539,9 +2540,14 @@ export function readSessionRecord(
 
 /** The record to keep. A named profile is never replaced, so a bare resume that
  *  ran under the base cannot undo where a session started; a base record gives
- *  way to a named one. */
-export function mergeSession(old: SessionRecord | undefined, rec: SessionRecord): SessionRecord {
-  return old && (old.profile !== "default" || rec.profile === "default")
+ *  way to a named one, and so does one `isCurrent` rejects (a deleted profile,
+ *  another profiles root). */
+export function mergeSession(
+  old: SessionRecord | undefined,
+  rec: SessionRecord,
+  isCurrent: (r: SessionRecord) => boolean = () => true,
+): SessionRecord {
+  return old && isCurrent(old) && (old.profile !== "default" || rec.profile === "default")
     ? { ...old, at: Math.max(old.at, rec.at) }
     : rec;
 }
@@ -2553,18 +2559,23 @@ export function writeSessionRecord(
   dir: string,
   id: string,
   rec: SessionRecord,
+  isCurrent: (r: SessionRecord) => boolean = () => true,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!SESSION_ID_RE.test(id)) return false;
   const file = sessionPath(dir, id, platform);
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  // shortcut: two writers of one id at once can lose the other's merge; the only
+  // such pair is a hook racing the install backfill, and the resolver still has history.
   try {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify(mergeSession(readSessionRecord(dir, id, platform), rec))}\n`);
+    writeFileSync(tmp, `${JSON.stringify(mergeSession(readSessionRecord(dir, id, platform), rec, isCurrent))}\n`);
     renameSync(tmp, file);
     return true;
   } catch {
-    rmSync(tmp, { force: true });
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
     return false;
   }
 }
@@ -2592,7 +2603,10 @@ export function pruneSessions(
     }
   });
   aged.sort((a, b) => b.t - a.t);
-  for (const { n } of aged.slice(max)) rmSync(P.join(dir, n), { force: true });
+  for (const { n } of aged.slice(max))
+    try {
+      rmSync(P.join(dir, n), { force: true });
+    } catch {}
 }
 
 /** Earliest prompt per session in a history.jsonl, which Claude Code keeps per
@@ -2612,7 +2626,7 @@ export function historySessions(file: string, only?: string): Map<string, { at: 
       const j = JSON.parse(line) as { sessionId?: unknown; timestamp?: unknown; project?: unknown } | null;
       if (!j || typeof j.sessionId !== "string" || typeof j.timestamp !== "number") continue;
       const id = j.sessionId.toLowerCase();
-      if (want !== undefined && id !== want) continue;
+      if (!SESSION_ID_RE.test(id) || (want !== undefined && id !== want)) continue;
       const old = out.get(id);
       if (old === undefined || j.timestamp < old.at)
         out.set(id, { at: j.timestamp, ...(typeof j.project === "string" ? { cwd: j.project } : {}) });
@@ -2712,6 +2726,7 @@ export function recordLaunch(
     sessionsDir(L.home, L.platform),
     id,
     { profile: name, configDir: dir, cwd, at: now, source: "launch" },
+    (r) => recordIsCurrent(L, r),
     L.platform,
   );
 }
@@ -2779,6 +2794,7 @@ async function cmdHook(L: Layout, args: string[]): Promise<void> {
       at: Date.now(),
       ...(typeof input.source === "string" ? { source: input.source } : {}),
     },
+    (r) => recordIsCurrent(L, r),
     L.platform,
   );
   pruneSessions(dir, MAX_SESSION_RECORDS, L.platform);
@@ -2797,9 +2813,15 @@ export function sessionHistories(L: Layout, only?: string): ProfileHistory[] {
 }
 
 /** A profile's dir now, or undefined when it does not exist. */
-function profileDirOf(L: Layout, name: string): string | undefined {
+export function profileDirOf(L: Layout, name: string): string | undefined {
   if (name === "default") return L.base;
   return NAME_RE.test(name) && profileExists(L, name) ? profileDir(L, name) : undefined;
+}
+
+/** True while a record's config dir is still its profile's dir. */
+export function recordIsCurrent(L: Layout, r: SessionRecord): boolean {
+  const dir = profileDirOf(L, r.profile);
+  return dir !== undefined && samePath(r.configDir, dir, L.platform);
 }
 
 export function resolveFor(L: Layout, id: string): ResolvedSession {
@@ -2819,6 +2841,7 @@ export function backfillSessions(
   dir: string,
   histories: readonly ProfileHistory[],
   dirOf: (name: string) => string,
+  isCurrent: (r: SessionRecord) => boolean = () => true,
   platform: NodeJS.Platform = process.platform,
 ): { added: number; failed: number } {
   const all = histories.flatMap((h) => [...h.first].map(([id, hit]) => ({ id, profile: h.profile, ...hit })));
@@ -2839,7 +2862,7 @@ export function backfillSessions(
   let failed = 0;
   for (const [id, rec] of merged) {
     const had = readSessionRecord(dir, id, platform) !== undefined;
-    if (!writeSessionRecord(dir, id, rec, platform)) failed++;
+    if (!writeSessionRecord(dir, id, rec, isCurrent, platform)) failed++;
     else if (!had) added++;
   }
   pruneSessions(dir, MAX_SESSION_RECORDS, platform);
@@ -2849,8 +2872,8 @@ export function backfillSessions(
 const CLAUDE_SHIM_MARKER = "generated by claudep shim";
 
 /** The claude shim. Pure sh builtins on the passthrough path: it execs the
- *  next claude on PATH after itself (the first that is not itself when it is
- *  not on PATH), so two copies of the shim never exec each other. Only a bare
+ *  next claude on PATH after itself (the first that is not itself only when it
+ *  is not on PATH), so copies of the shim on PATH never exec each other. Only a bare
  *  resume (no CLAUDE_CONFIG_DIR) asks claudep, which prints a named profile or
  *  nothing; when claudep cannot answer it says so and passes through. */
 export function claudeShim(bun: string, self: string): string {
@@ -2870,7 +2893,7 @@ for d in $PATH; do
 done
 unset IFS
 set +f
-real=\${after:-$first}
+if [ -n "$seen" ]; then real=$after; else real=$first; fi
 if [ -z "$real" ]; then echo "claude: no claude on PATH besides the claudep shim ($0)" >&2; exit 127; fi
 if [ -z "\${CLAUDE_CONFIG_DIR+x}" ]; then
   for a in "$@"; do
@@ -2929,6 +2952,7 @@ async function cmdShim(L: Layout, args: string[]): Promise<void> {
     records,
     sessionHistories(L),
     (n) => profileDirOf(L, n) ?? profileDir(L, n),
+    (r) => recordIsCurrent(L, r),
     L.platform,
   );
   ok(
@@ -2940,7 +2964,7 @@ async function cmdShim(L: Layout, args: string[]): Promise<void> {
   }
   const real = findClaude();
   const dirs = splitPathVar(process.env.PATH ?? "", L.platform);
-  const shimAt = dirs.findIndex((d) => withoutDir(d, dir, L.platform) === "");
+  const shimAt = dirs.findIndex((d) => withoutDir(d, dir, realpathSync, L.platform) === "");
   const realAt = real ? dirs.findIndex((d) => samePath(P.resolve(d), P.dirname(real.bin), L.platform)) : -1;
   if (shimAt < 0)
     warn(

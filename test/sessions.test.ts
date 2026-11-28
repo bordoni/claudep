@@ -115,6 +115,8 @@ describe("records", () => {
     r = mergeSession(r, rec("default", 3));
     r = mergeSession(r, rec("c2", 4));
     expect(r).toEqual(rec("c1", 4));
+    // A named record that no longer fits the layout (profile deleted, other root) gives way.
+    expect(mergeSession(rec("gone", 1), rec("c2", 2), (x) => x.profile !== "gone")).toEqual(rec("c2", 2));
   });
 
   test("one file per session, written whole, and the oldest pruned", () => {
@@ -124,6 +126,8 @@ describe("records", () => {
     expect(writeSessionRecord(dir, A, rec("c2", 2))).toBe(true);
     expect(readSessionRecord(dir, A)).toEqual(rec("c1", 2));
     expect(writeSessionRecord(dir, "../x", rec("c1", 1))).toBe(false);
+    expect(readSessionRecord(dir, "../x")).toBeUndefined();
+    expect(writeSessionRecord(join(h.home, ".claude.json", "nope"), A, rec("c1", 1))).toBe(false);
     writeFileSync(join(dir, `${B}.json`), "null\n");
     expect(readSessionRecord(dir, B)).toBeUndefined();
     const old = join(h.home, "old");
@@ -147,9 +151,12 @@ describe("records", () => {
         "null",
         JSON.stringify({ display: "a", timestamp: 10, project: "/early", sessionId: A.toUpperCase() }),
         JSON.stringify({ display: "c", timestamp: 5, sessionId: B }),
+        JSON.stringify({ display: "d", timestamp: 1, sessionId: "" }),
+        JSON.stringify({ display: "e", timestamp: 1, sessionId: "../x" }),
       ].join("\n"),
     );
     expect(historySessions(file).get(A)).toEqual({ at: 10, cwd: "/early" });
+    expect([...historySessions(file).keys()].sort()).toEqual([A, B].sort());
     expect([...historySessions(file, B.toUpperCase()).keys()]).toEqual([B]);
     expect(historySessions(join(h.home, "missing")).size).toBe(0);
   });
@@ -178,8 +185,8 @@ describe("records", () => {
 
 describe("no-recursion lookup", () => {
   test("PATH without the shim dir, in any spelling", () => {
-    expect(withoutDir("/s/bin:/usr/bin:/s/bin/:/x", "/s/bin", "linux", (p) => p)).toBe("/usr/bin:/x");
-    expect(withoutDir("C:\\S\\bin;C:\\x", "c:\\s\\bin", "win32", (p) => p)).toBe("C:\\x");
+    expect(withoutDir("/s/bin:/usr/bin:/s/bin/:/x", "/s/bin", (p) => p, "linux")).toBe("/usr/bin:/x");
+    expect(withoutDir("C:\\S\\bin;C:\\x", "c:\\s\\bin", (p) => p, "win32")).toBe("C:\\x");
     expect(shimDir("/h", "linux")).toBe("/h/.local/share/claudep/bin");
   });
 
@@ -314,6 +321,11 @@ describe.skipIf(WIN)("the claude shim", () => {
     writeFileSync(join(copy, "claude"), readFileSync(join(s.shim, "claude")), { mode: 0o755 });
     const r = await s.claude(["-p", "x"], { PATH: `${s.shim}${delimiter}${copy}${delimiter}${s.bin}` });
     expect(r.calls).toEqual([{ argv: ["-p", "x"], configDir: null }]);
+    const copies = await runCommand([join(s.shim, "claude"), "-p", "x"], {
+      home: s.h.home,
+      env: { PATH: `${s.shim}${delimiter}${copy}${delimiter}${empty}` },
+    });
+    expect(copies.exitCode).toBe(127);
     // claudep itself skips the shim dir, so `claudep run default --resume` stays on default.
     writeSessionRecord(s.records, A, rec("c2", 1, { configDir: join(s.h.profilesRoot, "c2") }));
     await runCli(["run", "default", "--", "--resume", A], {
