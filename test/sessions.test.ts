@@ -168,7 +168,7 @@ describe("records", () => {
         JSON.stringify({ display: "e", timestamp: 1, sessionId: "../x" }),
       ].join("\n"),
     );
-    expect(historySessions(file).get(A)).toEqual({ at: 10, cwd: "/early" });
+    expect(historySessions(file).get(A)).toEqual({ at: 10, last: 20, cwd: "/early" });
     expect([...historySessions(file).keys()].sort()).toEqual([A, B].sort());
     expect([...historySessions(file, B.toUpperCase()).keys()]).toEqual([B]);
     expect(historySessions(join(h.home, "missing")).size).toBe(0);
@@ -191,7 +191,7 @@ describe("records", () => {
       (n) => dirs[n] as string,
     );
     expect(out).toEqual({ added: 1, failed: 0 });
-    expect(readSessionRecord(dir, A)).toMatchObject({ profile: "c1", at: 20, source: "history" });
+    expect(readSessionRecord(dir, A)).toMatchObject({ profile: "c1", at: 5, source: "history" });
     expect(statSync(join(dir, `${A}.json`)).mtimeMs).toBe(20);
     expect(readSessionRecord(dir, B)).toMatchObject({ profile: "c2", at: 50 });
   });
@@ -371,6 +371,22 @@ test.if(WIN)("shim install refuses on Windows", async () => {
 });
 
 describe("recording", () => {
+  test("concurrent hooks for one session: a named profile always ends up owning it", async () => {
+    using h = fakeHome();
+    await runCli(["init", "c1", "--no-login"], { home: h.home });
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        runCli(["hook", "session-start"], {
+          home: h.home,
+          stdin: JSON.stringify({ session_id: A, cwd: "/w" }),
+          env: i % 2 ? { CLAUDE_CONFIG_DIR: join(h.profilesRoot, "c1") } : {},
+        }),
+      ),
+    );
+    expect(readSessionRecord(sessionsDir(h.home), A)).toMatchObject({ profile: "c1" });
+    expect(readdirSync(sessionsDir(h.home))).toEqual([`${A}.json`]);
+  });
+
   test("the hook: a usage error, and a custom base recorded as default with its dir", async () => {
     using h = fakeHome();
     expect((await runCli(["hook", "nope"], { home: h.home })).exitCode).toBe(64);

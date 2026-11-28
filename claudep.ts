@@ -2583,26 +2583,31 @@ export function writeSessionRecord(
   id: string,
   rec: SessionRecord,
   isCurrent: (r: SessionRecord) => boolean = () => true,
+  mtimeMs: number = rec.at,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!SESSION_ID_RE.test(id)) return false;
   const file = sessionPath(dir, id, platform);
-  const secs = rec.at / 1000;
+  const secs = mtimeMs / 1000;
   for (let attempt = 0; attempt < 3; attempt++) {
+    // Whether the file existed is decided before reading it: only a file seen
+    // here may be replaced; a new one must go through link().
+    const existed = existsSync(file);
     const old = readSessionRecord(dir, id, platform);
     const next = mergeSession(old, rec, isCurrent);
     const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
-      if (old && next.profile === old.profile && next.configDir === old.configDir) {
-        if (statSync(file).mtimeMs < rec.at) utimesSync(file, secs, secs);
+      if (old && next.profile === old.profile && samePath(next.configDir, old.configDir, platform)) {
+        if (statSync(file).mtimeMs < mtimeMs) utimesSync(file, secs, secs);
         return true;
       }
       mkdirSync(dir, { recursive: true });
       writeFileSync(tmp, `${JSON.stringify(next)}\n`);
-      utimesSync(tmp, secs, secs);
       // shortcut: two writers replacing the same default or stale record race; the later named owner wins.
-      if (existsSync(file)) renameSync(tmp, file);
+      if (existed) renameSync(tmp, file);
       else linkSync(tmp, file);
+      // The mtime is set on the record itself, never on a temp file a pruner could take for stale.
+      utimesSync(file, secs, secs);
       return true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
@@ -2650,10 +2655,14 @@ export function pruneSessions(
     } catch {}
 }
 
-/** Earliest prompt per session in a history.jsonl, which Claude Code keeps per
+/** A session in one history.jsonl: its first prompt (`at`, with that prompt's
+ *  directory) and its last. */
+export type HistoryHit = { at: number; last?: number; cwd?: string };
+
+/** Earliest and latest prompt per session in a history.jsonl, which Claude Code keeps per
  *  config dir. With `only`, just that session, without parsing other lines. */
-export function historySessions(file: string, only?: string): Map<string, { at: number; cwd?: string }> {
-  const out = new Map<string, { at: number; cwd?: string }>();
+export function historySessions(file: string, only?: string): Map<string, HistoryHit> {
+  const out = new Map<string, HistoryHit>();
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -2669,14 +2678,16 @@ export function historySessions(file: string, only?: string): Map<string, { at: 
       const id = j.sessionId.toLowerCase();
       if (!SESSION_ID_RE.test(id) || (want !== undefined && id !== want)) continue;
       const old = out.get(id);
+      const last = Math.max(old?.last ?? j.timestamp, j.timestamp);
       if (old === undefined || j.timestamp < old.at)
-        out.set(id, { at: j.timestamp, ...(typeof j.project === "string" ? { cwd: j.project } : {}) });
+        out.set(id, { at: j.timestamp, last, ...(typeof j.project === "string" ? { cwd: j.project } : {}) });
+      else old.last = last;
     } catch {}
   }
   return out;
 }
 
-export type ProfileHistory = { profile: string; first: Map<string, { at: number; cwd?: string }> };
+export type ProfileHistory = { profile: string; first: Map<string, HistoryHit> };
 
 export type ResolvedSession = {
   profile: string;
@@ -2712,12 +2723,15 @@ export function resolveSession(
   for (const h of histories) {
     const hit = h.first.get(id);
     if (!hit || h.profile === "default" || dirOf(h.profile) === undefined) continue;
-    if (!best || hit.at < (best.at ?? 0)) best = { profile: h.profile, via: "history", ...hit };
+    if (!best || hit.at < (best.at ?? 0))
+      best = { profile: h.profile, via: "history", at: hit.at, ...(hit.cwd ? { cwd: hit.cwd } : {}) };
   }
   if (best) return best;
   if (valid) return fromRecord(rec);
   const base = histories.find((h) => h.profile === "default")?.first.get(id);
-  return base ? { profile: "default", via: "history", ...base } : { profile: "default", via: "none" };
+  return base
+    ? { profile: "default", via: "history", at: base.at, ...(base.cwd ? { cwd: base.cwd } : {}) }
+    : { profile: "default", via: "none" };
 }
 
 /** The value of the first of `names` in claude args, as `--flag value` or
@@ -2768,6 +2782,7 @@ export function recordLaunch(
     id,
     { profile: name, configDir: dir, cwd, at: now, source: "launch" },
     (r) => recordIsCurrent(L, r),
+    now,
     L.platform,
   );
 }
@@ -2836,6 +2851,7 @@ async function cmdHook(L: Layout, args: string[]): Promise<void> {
       ...(typeof input.source === "string" ? { source: input.source } : {}),
     },
     (r) => recordIsCurrent(L, r),
+    undefined,
     L.platform,
   );
   pruneSessions(dir, MAX_SESSION_RECORDS, L.platform);
@@ -2877,8 +2893,9 @@ export function resolveFor(L: Layout, id: string): ResolvedSession {
 
 /** Seeds the records from every history.jsonl: earliest prompt first, so
  *  mergeSession keeps the profile that saw the session first, and a record
- *  already on disk keeps its profile the same way. Each record's time is its
- *  last prompt, so a backfill never looks newer than a live session. */
+ *  already on disk keeps its profile the same way. A record's `at` is its
+ *  first prompt and its mtime its last, so a backfill never looks newer than
+ *  a live session. */
 export function backfillSessions(
   dir: string,
   histories: readonly ProfileHistory[],
@@ -2887,25 +2904,27 @@ export function backfillSessions(
   platform: NodeJS.Platform = process.platform,
 ): { added: number; failed: number } {
   const all = histories.flatMap((h) => [...h.first].map(([id, hit]) => ({ id, profile: h.profile, ...hit })));
-  all.sort((a, b) => a.at - b.at);
-  const merged = new Map<string, SessionRecord>();
-  for (const e of all)
-    merged.set(
-      e.id,
-      mergeSession(merged.get(e.id), {
-        profile: e.profile,
-        configDir: dirOf(e.profile),
-        at: e.at,
-        source: "history",
-        ...(e.cwd ? { cwd: e.cwd } : {}),
-      }),
-    );
+  all.sort((x, y) => x.at - y.at);
+  const merged = new Map<string, { rec: SessionRecord; last: number }>();
+  for (const e of all) {
+    const prev = merged.get(e.id);
+    const rec = mergeSession(prev?.rec, {
+      profile: e.profile,
+      configDir: dirOf(e.profile),
+      at: e.at,
+      source: "history",
+      ...(e.cwd ? { cwd: e.cwd } : {}),
+    });
+    const first = Math.min(prev?.rec.at ?? e.at, e.at);
+    merged.set(e.id, { rec: { ...rec, at: first }, last: Math.max(prev?.last ?? 0, e.last ?? e.at) });
+  }
   let added = 0;
   let failed = 0;
-  const newest = [...merged].sort((x, y) => y[1].at - x[1].at).slice(0, MAX_SESSION_RECORDS);
-  for (const [id, rec] of newest) {
+  // Kept by last prompt, so a long session still in use outlives newer idle ones.
+  const newest = [...merged].sort((x, y) => y[1].last - x[1].last).slice(0, MAX_SESSION_RECORDS);
+  for (const [id, { rec, last }] of newest) {
     const had = existsSync(sessionPath(dir, id, platform));
-    if (!writeSessionRecord(dir, id, rec, isCurrent, platform)) failed++;
+    if (!writeSessionRecord(dir, id, rec, isCurrent, last, platform)) failed++;
     else if (!had) added++;
   }
   pruneSessions(dir, MAX_SESSION_RECORDS, platform);
