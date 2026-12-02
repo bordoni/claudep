@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- `claudep list` and `status` name the model when a `rate_limit` marker is about one model only, as in `work: Fable limit until Nov 17, 6:00 PM EST`. That takes a usage cache in which the model's week is full and the account's windows are not. `--json` adds `model` to `failure`, and `doctor` prints the same line.
+- Times in `claudep list`, `status`, `doctor` and `usage` carry their zone, as in `Nov 13, 8:28 PM EST`, and follow `TZ`.
+- `claudep statusline` keeps the per-model windows an earlier `claudep usage` saw until five hours after they reset. It used to drop them from `~/.claudep/.usage/<name>.json`. It also rewrites that file once an hour when the numbers have not changed.
+
+### Fixed
+
+- A `rate_limit` or `billing_error` marker stops showing in `claudep list`, `status` and `doctor` when the limit is over: at the reset time in the profile's usage cache, or five hours after it was seen when the cache has none that applies. It used to stay until a print-mode run exited 0, even when the profile worked again. Login markers and exit codes 75 and 77 are unchanged.
+- `claudep usage` saves a reading in which only a model's percentage changed. It used to keep the old one.
+- `claudep doctor` knows `child-logs` and `config.json`, which Claude Code 2.1.334 counts as per-profile state, and no longer reports them as unexpected.
+
 ## [0.9.1] - 2026-11-28
 
 ### Added

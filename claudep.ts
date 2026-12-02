@@ -276,7 +276,7 @@ export const SHARED_DIRS = [
 ] as const;
 
 /** Per-profile state. First block is Claude Code's own runtime-state list as of
- *  2.1.263, then observed extras, then what 2.1.280 and 2.1.311 added to that
+ *  2.1.263, then observed extras, then what later versions added to that
  *  list. Never shared, and a name here is never shared by the top-level *.md
  *  rule either. Lock files are private by pattern; see isKnownPrivate(). */
 export const KNOWN_PRIVATE = new Set<string>([
@@ -370,6 +370,9 @@ export const KNOWN_PRIVATE = new Set<string>([
   "remote-control",
   // Trusted-device keys; 2.1.311 writes them to ~/.claude whatever the config dir.
   ".device-keys.json",
+  // Added to Claude Code's runtime-state list by 2.1.334 (checked 2026-12-02).
+  "child-logs",
+  "config.json",
   // claudep's own per-profile files.
   "claudep.env",
   "claudep.settings.json",
@@ -3072,7 +3075,7 @@ async function collectRows(L: Layout, names: string[], live: boolean): Promise<{
   const rows = await Promise.all(
     names.map(async (name) => {
       const dir = name === "default" ? L.base : profileDir(L, name);
-      const failure = readFailure(L, name);
+      const failure = await shownFailure(L, name, Date.now() / 1000);
       return {
         name,
         dir,
@@ -3136,8 +3139,9 @@ function timeoutNote(): string {
 
 /** The flat object `status --json` prints for one row; `list --json` prints an array of them. */
 function rowJson(row: Row): JsonObject {
-  const failure = row.failure ? { failure: { error: row.failure.error, at: row.failure.at } } : {};
-  return { name: row.name, dir: row.dir, ...row.status, ...failure };
+  if (!row.failure) return { name: row.name, dir: row.dir, ...row.status };
+  const { error, at, model } = row.failure;
+  return { name: row.name, dir: row.dir, ...row.status, failure: { error, at, ...(model ? { model } : {}) } };
 }
 
 async function cmdList(L: Layout, args: string[]): Promise<void> {
@@ -3367,8 +3371,9 @@ export function runSettings(
 // 2.1.323 a hook that takes 50 ms is killed when claude exits. So each hook is
 // one shell builtin, `printf` into a redirect, one entry per error name, and
 // writes "<error> <run id>" to <profiles root>/.health/<name>, a path fixed at
-// launch. No stdin, no subprocess, no token. list, status and doctor read it;
-// run maps it to exit 77 or 75.
+// launch. No stdin, no subprocess, no token. list, status and doctor read it
+// through shownFailure, which drops a limit that is over; run maps the raw
+// marker to exit 77 or 75.
 // ---------------------------------------------------------------------------
 
 /** StopFailure errors that mean the login or the account needs a person (exit 77). */
@@ -3383,8 +3388,9 @@ export const LOGIN_FAILURES = [
 export const LIMIT_FAILURES = ["rate_limit", "billing_error"] as const;
 export const STOP_FAILURES: readonly string[] = [...LOGIN_FAILURES, ...LIMIT_FAILURES];
 
-/** `at` is epoch seconds, from the marker's mtime. */
-export type Failure = { error: string; at: number; run?: string };
+/** `at` is epoch seconds, from the marker's mtime. `model` and `resets` are
+ *  added by shownFailure when the usage cache says only that model is limited. */
+export type Failure = { error: string; at: number; run?: string; model?: string; resets?: string };
 
 export function failureKind(error: string): "login" | "limit" | undefined {
   if ((LOGIN_FAILURES as readonly string[]).includes(error)) return "login";
@@ -3471,20 +3477,83 @@ export function printMode(args: readonly string[]): boolean {
   return false;
 }
 
-/** "Nov 12, 9:14 PM" in local time. */
-function seenText(at: number): string {
-  return new Date(at * 1000).toLocaleString("en-US", {
+/** "Nov 12, 9:14 PM EST": local time, which follows TZ, and its zone. */
+function timeText(at: number): string {
+  const text = new Date(at * 1000).toLocaleString("en-US", {
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
+    timeZoneName: "short",
   });
+  return text.replace(" at ", ", "); // macOS says "Nov 12 at 9:14 PM"
+}
+
+const FIVE_HOURS = 5 * 3600;
+const WEEK = 7 * 86_400;
+
+/** When a limit marker stops counting, and the model when only that one is
+ *  limited. The cache can be older or newer than the marker, so a window says
+ *  something about it only if the marker fell inside it, or if the window
+ *  began later, which means the limit has reset since. A window that is not
+ *  full can have filled after the cache was written, so without a full one the
+ *  marker lasts five hours at most. */
+export function limitOf(
+  f: Failure,
+  u: Usage | undefined,
+  now: number,
+): { until: number; model?: string; resets?: string } {
+  let until = f.at + FIVE_HOURS;
+  if (!u) return { until };
+  let full = 0;
+  let undated = false;
+  for (const [w, length] of [
+    [u.fiveHour, FIVE_HOURS],
+    [u.sevenDay, WEEK],
+  ] as const) {
+    if (!w) continue;
+    const end = resetAt(w, u.at);
+    if (end !== undefined && end <= f.at) continue;
+    if (end !== undefined && end - length > f.at) until = Math.min(until, end - length);
+    else if (w.usedPercentage >= 100) {
+      if (end === undefined) undated = true;
+      else full = Math.max(full, end);
+    } else if (end !== undefined && length === FIVE_HOURS) until = Math.min(until, end);
+  }
+  // A full window whose reset cannot be read counts for the whole five hours.
+  if (undated) return { until: Math.max(full, f.at + FIVE_HOURS) };
+  if (full) until = full;
+  // Once the account's window has reset, a model can still be full.
+  if (full > now) return { until };
+  // Account numbers from more than five hours before the marker say nothing about it.
+  if (f.error !== "rate_limit" || u.at < f.at - FIVE_HOURS) return { until };
+  const models = Object.entries(u.models ?? {})
+    .map(([name, w]) => ({ name: name.replace(/ only$/, ""), w, end: resetAt(w, u.at) }))
+    .filter(({ w, end }) => w.usedPercentage >= 100 && (end === undefined || (end > f.at && end - WEEK <= f.at)))
+    .map((m) => ({ ...m, until: m.end ?? f.at + FIVE_HOURS }))
+    .sort((a, b) => b.until - a.until);
+  const last = models[0];
+  if (!last) return { until };
+  const resets = last.end === undefined ? last.w.resets : timeText(last.end);
+  const open = models.filter((m) => m.until > now);
+  return { until: last.until, model: open.map((m) => m.name).join(", "), ...(resets ? { resets } : {}) };
+}
+
+/** The marker as list, status and doctor show it: a login error until it is
+ *  cleared, a limit until it is over. */
+export async function shownFailure(L: Layout, name: string, now: number): Promise<Failure | undefined> {
+  const f = readFailure(L, name);
+  if (!f || failureKind(f.error) !== "limit") return f;
+  const { until, ...which } = limitOf(f, await readUsageCache(L, name), now);
+  return now < until ? { ...f, ...which } : undefined;
 }
 
 export function failureNote(name: string, f: Failure, login: string): string {
   const kind = failureKind(f.error);
-  if (kind === "login") return `${name} needs a login: ${f.error}, seen ${seenText(f.at)}. Log in: ${login}`;
-  return `${name} hit a limit: ${f.error}, seen ${seenText(f.at)}`;
+  if (kind === "login") return `${name} needs a login: ${f.error}, seen ${timeText(f.at)}. Log in: ${login}`;
+  if (f.model)
+    return `${name}: ${f.model} limit${f.resets ? ` until ${f.resets}` : ""} (${f.error}, seen ${timeText(f.at)})`;
+  return `${name} hit a limit: ${f.error}, seen ${timeText(f.at)}`;
 }
 
 function cmdSettings(L: Layout, args: string[]): void {
@@ -3619,8 +3688,8 @@ export async function readUsageCache(L: Layout, name: string): Promise<Usage | u
 /** The windows in `claude -p /usage`'s text, as 2.1.286 prints them:
  *  "Current session: 2% used · resets Oct 17 at 1:59pm (America/New_York)",
  *  "Current week (all models): …" and one "Current week (<model>): …" per
- *  model. The reset stays Claude Code's text; its format is not stable
- *  enough to turn into a date. */
+ *  model. The reset stays Claude Code's text, because its format changes;
+ *  resetAt reads the forms seen so far and gives up on any other. */
 export function parseUsageText(text: string, now: number): Usage | undefined {
   const re = /^Current (session|week \(([^)]*)\)):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+?))?\s*$/gm;
   const u: Usage = { at: now, source: "usage" };
@@ -3645,17 +3714,42 @@ export function parseUsageOutput(out: string, now: number): Usage | undefined {
   }
 }
 
-/** When a window resets, short and in local time. */
-function resetsText(w: UsageWindow | undefined): string {
-  if (!w) return "-";
-  if (w.resets) return w.resets.replace(/\s*\([^)]*\)$/, "");
-  if (w.resetsAt === undefined) return "-";
-  return new Date(w.resetsAt * 1000).toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+/** When a window resets, in epoch seconds: the statusline's number, or
+ *  `/usage`'s text in the two forms seen so far, "Nov 17, 11pm (UTC)" and
+ *  "Oct 17 at 1:59pm (America/New_York)". Undefined for any other wording.
+ *  The text has a year only when it is not the current one, so the date is
+ *  the first after `seen`, when the window was read. */
+export function resetAt(w: UsageWindow, seen: number): number | undefined {
+  if (w.resetsAt !== undefined) return w.resetsAt;
+  const m = /^([A-Z][a-z]{2} \d{1,2})(?:, (\d{4}))?(?:,| at) (1[0-2]|[1-9])(?::(\d{2}))?([ap])m \(([^)]+)\)$/.exec(
+    w.resets ?? "",
+  );
+  if (!m) return undefined;
+  /** How far the zone's clock is ahead of UTC at `ms`. */
+  const offset = (ms: number) =>
+    Date.parse(`${new Date(ms).toLocaleString("sv-SE", { timeZone: m[6] }).replace(" ", "T")}Z`) - ms;
+  const year = new Date(seen * 1000).getUTCFullYear();
+  for (const y of m[2] ? [Number(m[2])] : [year - 1, year, year + 1]) {
+    // The wall clock read as UTC, then moved by the zone's offset. The offsets a day before and
+    // after cover a reset near a daylight-saving change, and both fit in the hour that repeats.
+    const wall = Date.parse(`${m[1]}, ${y} ${(Number(m[3]) % 12) + (m[5] === "p" ? 12 : 0)}:${m[4] ?? "00"} UTC`);
+    try {
+      for (const near of [wall - 86_400_000, wall + 86_400_000]) {
+        const at = wall - offset(near);
+        // The text drops the seconds, so a reset in the same minute still counts.
+        if (at + offset(at) === wall && (m[2] || at / 1000 > seen - 60)) return at / 1000;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** When a window resets, in local time, or Claude Code's own words when they are not understood. */
+function resetsText(w: UsageWindow | undefined, seen: number): string {
+  const at = w && resetAt(w, seen);
+  return at === undefined ? (w?.resets ?? "-") : timeText(at);
 }
 
 /** "now", "4 min ago", "3 h ago", "2 d ago". */
@@ -3675,9 +3769,9 @@ export function formatUsageTable(rows: UsageRow[], now: number): string[] {
   const data = rows.map((r) => [
     r.name,
     pct(r.usage?.fiveHour),
-    resetsText(r.usage?.fiveHour),
+    resetsText(r.usage?.fiveHour, r.usage?.at ?? now),
     pct(r.usage?.sevenDay),
-    resetsText(r.usage?.sevenDay),
+    resetsText(r.usage?.sevenDay, r.usage?.at ?? now),
     (r.timedOut ? "timeout, " : "") +
       (r.usage ? (r.live ? "now" : `${ageText(r.usage.at, now)} (${r.usage.source})`) : "never"),
   ]);
@@ -3748,11 +3842,23 @@ async function cmdUsage(L: Layout, args: string[]): Promise<void> {
     );
 }
 
-/** Writes the cache only when the windows changed, since the statusline runs on every render. */
+/** Writes the cache. The statusline runs on every render, so it writes only when
+ *  the windows changed, or once an hour so `at` stays near when they were seen. Its
+ *  input has no per-model windows, so it keeps the ones `/usage` reported, with their
+ *  reset as a number, until no marker from before the reset can still show. */
 export function writeUsageCache(L: Layout, name: string, u: Usage, old: Usage | undefined): boolean {
   const same = (a?: UsageWindow, b?: UsageWindow) =>
     a?.usedPercentage === b?.usedPercentage && a?.resetsAt === b?.resetsAt && a?.resets === b?.resets;
-  if (old?.source === u.source && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay)) return false;
+  if (u.source === "statusline") {
+    const recent = old?.source === u.source && u.at - old.at < 3600;
+    if (recent && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay)) return false;
+    const models: Record<string, UsageWindow> = {};
+    for (const [name, w] of Object.entries(old?.models ?? {})) {
+      const resetsAt = resetAt(w, old?.at ?? u.at);
+      if (resetsAt !== undefined && resetsAt + FIVE_HOURS > u.at) models[name] = { ...w, resetsAt };
+    }
+    if (Object.keys(models).length) u = { ...u, models };
+  }
   const file = usageCachePath(L, name);
   mkdirSync(pathApi(L.platform).dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(u)}\n`);
@@ -4851,7 +4957,7 @@ async function cmdDoctor(L: Layout, args: string[]): Promise<void> {
       );
     const s = await loginOf(L, dir, ask);
     const login = loginCommand(name, readLoginFlags(dir));
-    const failure = readFailure(L, name);
+    const failure = await shownFailure(L, name, Date.now() / 1000);
     if (failure && failureKind(failure.error) === "login")
       report.add("stop-failure", failure.error, "fail", failureNote(name, failure, login), {
         problem: true,

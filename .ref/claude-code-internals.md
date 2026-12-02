@@ -1,6 +1,6 @@
 # Claude Code internals that claudep depends on
 
-Verified against **Claude Code 2.1.311** (npm-global, Linux x64, build 2026-10-26) on 2026-10-27 by extracting minified source around known strings. Earlier passes: 2.1.259 on 2026-09-02, 2.1.263 on 2026-09-07, the native macOS 2.1.280 (`~/.local/share/claude/versions/2.1.280`, arm64) on 2026-09-30, and 2.1.286 for sections 9, 11, 13 and 14 in October. Minified names change between builds. The config-dir function is `Se()` in 2.1.263, `we()` in 2.1.280 and `Ne()` in 2.1.311; the runtime-state set is `Bi`, then `ca`, then `hl`. Snippets keep the names of the build they were read from, and each section says which. In 2.1.311 the name `Ne` is reused in several chunks; in this file `Ne()` is always the config-dir function from `chunk-cy3eb12w.js`. Sections 3, 5, 7, 13 and 14 changed in 2.1.311, and sections 15 and 16 are new. Re-verify after major updates; the "How to re-verify" section shows how.
+Verified against **Claude Code 2.1.311** (npm-global, Linux x64, build 2026-10-26) on 2026-10-27 by extracting minified source around known strings. Earlier passes: 2.1.259 on 2026-09-02, 2.1.263 on 2026-09-07, the native macOS 2.1.280 (`~/.local/share/claude/versions/2.1.280`, arm64) on 2026-09-30, and 2.1.286 for sections 9, 11, 13 and 14 in October. Minified names change between builds. The config-dir function is `Se()` in 2.1.263, `we()` in 2.1.280 and `Ne()` in 2.1.311; the runtime-state set is `Bi`, then `ca`, then `hl`. Snippets keep the names of the build they were read from, and each section says which. In 2.1.311 the name `Ne` is reused in several chunks; in this file `Ne()` is always the config-dir function from `chunk-cy3eb12w.js`. Sections 3, 5, 7, 13 and 14 changed in 2.1.311, and sections 15 and 16 are new. On 2026-12-02 sections 3, 15, 18, 19 and 20 were re-checked against **2.1.334** (npm-global, Linux x64); each says what that covered. The other sections were not. Re-verify after major updates; the "How to re-verify" section shows how.
 
 ## 1. `.claude.json` moves inside the config dir
 
@@ -88,6 +88,8 @@ function ha(e){let n=Cp(e);return!hl.has(n)&&!n.startsWith(".")&&!n.startsWith("
 - `.device-keys.lock`, in `~/.claude` only (section 2).
 
 claudep 0.7.1 adds `remote-settings.json.synced-at`, `ccr-home-seed.json`, `remote-control` and `.device-keys.json` to `KNOWN_PRIVATE`, and treats any top-level name ending in `.lock` or `.lock.owner` as private.
+
+**2.1.334 (2026-12-02).** The set (`EE`, search `new Set([".claude.json"`) adds two names to 2.1.311's and drops none: `child-logs`, a folder next to `bridge-spawn`, and `config.json`, a literal after `hfi-auth.json` whose writer I did not look for. Both are in `KNOWN_PRIVATE` now. `ha()`'s other rules and the lock files were not re-read.
 
 The legacy OAuth lock is `${realpath(Z0())}.lock`, which puts `~/.claudep/<name>.lock` next to each profile. `listProfileNames` skips it because `NAME_RE` allows no dots.
 
@@ -295,6 +297,8 @@ Last 24h · 412 requests · 5 sessions
   64%  Subagent-heavy sessions · 3 sessions ran 10+ subagents
 ```
 
+**2.1.334 (2026-12-02).** A live `claude -p /usage --output-format json` gave the same window lines, "Current week (Fable): 0% used · resets Dec 8, 11pm (UTC)", and under `TZ=America/New_York` "Dec 8, 6pm (America/New_York)". With no five-hour window open there is no `Current session` line. The formatter (`HU()`) adds the year only when it is not the current one, which en-US prints as "Jan 2, 2027, 11pm". The behaviours heading is now "What's contributing to your usage?", which claudep does not read. The code can attach a structured `usage_report` to the message that carries the text, but the JSON result document had no such field, so the text stays the source. `resetAt()` depends on this format; see `design-decisions.md`, 2026-12-02. The statusline payload was not re-checked.
+
 **Statusline**: the statusline JSON carries `rate_limits.five_hour` and `rate_limits.seven_day`, each `{used_percentage, resets_at}`, with `resets_at` in epoch seconds and `used_percentage` = `min(round(utilization*1000)/10, 100)`. Behind a Claude gateway a third key, `spend_limit`, adds `used_percentage` (which can pass 100), `resets_at`, and optionally `used_usd`, `limit_usd` and `period`. `rate_limits` is present when any of the three is. claudep reads only the first two, so a gateway-only payload has no usage. The payload's `version` field is the running version.
 
 ## 16. Credential variables Claude Code reads (2026-10-27, re-checked on 2.1.318 on 2026-11-05)
@@ -347,6 +351,8 @@ No `error_details` was present for this error.
 
 **Claude Code does not wait for StopFailure hooks** (2026-11-13, 2.1.323). With `sleep 0; echo x > file` the file was written; with `sleep 0.05` or longer it never was, and a bun script that slept 300 ms wrote nothing even seconds later, so the hook is killed when claude exits about a second after the error. That is why claudep's hooks are one `printf` builtin into a redirect, one entry per error name, and `run` polls for 300 ms after a failed print-mode exit. Five runs of `claudep t -p "reply ok"` on a logged-out throwaway profile all exited 77 with the marker written. The matcher is tested against `error`. The error names in the 2.1.322 binary are `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `verification_required`, `billing_error`, `rate_limit`, `overloaded`, `invalid_request`, `model_not_found`, `server_error`, `unknown`, `max_output_tokens` and `cloud_credential_error`. `verification_required` ("organization verification required") and `cloud_credential_error` are newer than 2.1.311. Not verified: a login whose refresh token is dead rather than absent. It is expected to end the same way, as `authentication_failed`.
 
+**2.1.334 (2026-12-02).** The same 13 error names, in the same enum (search `"oauth_org_not_allowed","account_on_hold"`), so the two groups in `claudep.ts` are complete. A logged-out `claude -p` in a throwaway config dir ran both a matched and an unmatched StopFailure hook from `--settings`, with the payload fields above, and `claudep work -p` there exited 77 with the marker written. How long Claude Code lets a hook run was not measured again, and a real `rate_limit` was not provoked.
+
 ## 19. Session records (2026-11-12, 2.1.322)
 
 Each live session writes `<config dir>/sessions/<pid>.json`, and Claude Code itself only reads names whose stem is a canonical integer. A record on the author's machine carried `pid`, `sessionId`, `cwd`, `startedAt`, `procStart`, `version`, `peerProtocol`, `peerFeatures`, `kind`, `entrypoint`, `pidDomain`, `asksForConvertedSkills`, `messagingSocketPath`, `name`, `nameSource`, `nameSince`, `status`, `updatedAt` and `statusUpdatedAt`. Next to it sits `<pid>.<sha256>.key`, which holds a peer token; `claudep ps` never opens it.
@@ -358,9 +364,13 @@ Each live session writes `<config dir>/sessions/<pid>.json`, and Claude Code its
 
 The binary's record reader (search `procStartFt`) keeps `cwd`, `startedAt`, `procStart`, `kind`, `sessionId`, `status`, `entrypoint` and `pidDomain`.
 
+**2.1.334 (2026-12-02).** 17 live 2.1.334 sessions carried the same 19 fields, plus `waitingFor` when the status is `waiting`. In all 17 `procStart` was field 22 of `/proc/<pid>/stat` and `pidDomain` was this host's. The kinds, the statuses and the pid 1 check are unchanged. In the code `pidDomain` on Windows is `linux:<lowercased hostname>`; `claudep ps` does not compare it there. `claudep ps` listed every one of these sessions and needs no change.
+
 ## 20. `claude mcp list` (2026-11-12, 2.1.322)
 
 `claude mcp list` prints "Checking MCP server health…", a blank line, then one line per server: `<name>: <url> (<TYPE>) - <status>` for http and sse, `<name>: <url> - <status>` for claude.ai connectors, `<name>: <command> <args> - <status>` for stdio. An issue follows the status after " — ". The statuses, from `tr()` and the constants beside it: `✓ Connected`, `! Connected · tools fetch failed`, `! Needs authentication`, `- Not configured`, `✘ Failed to connect`, `✘ <error>`, `⏸ Pending approval (run \`claude\` to approve)`, `✘ Rejected (see disabledMcpjsonServers in settings)` and `⊘ Disabled for this project (re-enable via /mcp)`. It exits 0 even when every server failed. Each check connects to the server (`connectToServer`), so stdio servers start and an MCP login can refresh. A run against a throwaway config dir echoed a stdio argument and 600 bytes of a server's HTML error page, which is why `claudep mcp --live` keeps only the name and state.
+
+**2.1.334 (2026-12-02).** Same lines and the same statuses; `✘ Connection error` is the one for a check that throws. A run against a throwaway config dir with a missing stdio command and two refused ports printed "✘ Failed to connect — ENOENT: …" and "— ECONNREFUSED: …", exited 0, and `claudep mcp --live` read all three. The `✓`, `!`, `-`, `⏸` and `⊘` statuses were read in the binary, not provoked.
 
 `mcp-needs-auth-cache.json` maps a server name to `{timestamp, id}`; on the author's machine only the base had one. Claude Code lists it as runtime state.
 
