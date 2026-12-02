@@ -3479,13 +3479,14 @@ export function printMode(args: readonly string[]): boolean {
 
 /** "Nov 12, 9:14 PM EST": local time, which follows TZ, and its zone. */
 function timeText(at: number): string {
-  return new Date(at * 1000).toLocaleString("en-US", {
+  const text = new Date(at * 1000).toLocaleString("en-US", {
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
     timeZoneName: "short",
   });
+  return text.replace(" at ", ", "); // macOS says "Nov 12 at 9:14 PM"
 }
 
 const FIVE_HOURS = 5 * 3600;
