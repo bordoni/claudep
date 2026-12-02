@@ -9,11 +9,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ageText,
+  type Failure,
   formatUsageTable,
   layout,
+  limitOf,
   parseUsageOutput,
   parseUsageText,
   readUsageCache,
+  resetAt,
   statuslineUsage,
   type Usage,
   usageCachePath,
@@ -142,6 +145,147 @@ describe("the usage cache", () => {
     expect(writeUsageCache(L, "work", { ...u, fiveHour: { usedPercentage: 11, resetsAt: 5 } }, read)).toBe(true);
     expect(existsSync(join(h.base, ".usage"))).toBe(false);
   });
+
+  test("a /usage reading is always written, so a model that filled up and the time seen are current", async () => {
+    using h = fakeHome();
+    const L = layout({ HOME: h.home, USERPROFILE: h.home });
+    const week = { usedPercentage: 68, resets: "Nov 17, 11pm (UTC)" };
+    const u: Usage = {
+      sevenDay: week,
+      models: { Fable: { ...week, usedPercentage: 90 } },
+      at: SEEN,
+      source: "usage",
+    };
+    writeUsageCache(L, "work", u, undefined);
+    const full = { ...u, models: { Fable: { ...week, usedPercentage: 100 } }, at: SEEN + 60 };
+    expect(writeUsageCache(L, "work", full, u)).toBe(true);
+    expect(await readUsageCache(L, "work")).toEqual(full);
+  });
+
+  test("the statusline keeps the model windows /usage reported until they reset", async () => {
+    using h = fakeHome();
+    const L = layout({ HOME: h.home, USERPROFILE: h.home });
+    const old: Usage = {
+      models: {
+        Fable: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" },
+        Gone: { usedPercentage: 100, resets: "Nov 14, 5am (UTC)" },
+        Odd: { usedPercentage: 100, resets: "on Tuesday" },
+      },
+      at: SEEN,
+      source: "usage",
+    };
+    const u: Usage = { fiveHour: { usedPercentage: 10, resetsAt: SEEN + 9000 }, at: SEEN + 3600, source: "statusline" };
+    writeUsageCache(L, "work", u, old);
+    const read = await readUsageCache(L, "work");
+    expect(read?.models).toEqual({ Fable: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" } });
+    writeUsageCache(L, "work", { ...u, at: RESET + 1 }, read && { ...read, source: "usage" });
+    expect((await readUsageCache(L, "work"))?.models).toBeUndefined();
+  });
+});
+
+/** 2026-11-14 04:43 UTC, when the cache in these tests was read. */
+const SEEN = Date.UTC(2026, 10, 14, 4, 43) / 1000;
+/** Nov 17, 11pm UTC. */
+const RESET = Date.UTC(2026, 10, 17, 23) / 1000;
+const HOUR = 3600;
+
+describe("resetAt", () => {
+  const at = (resets: string, seen = SEEN) => resetAt({ usedPercentage: 1, resets }, seen);
+
+  test("reads both forms of /usage's text, with the zone and daylight saving", () => {
+    expect(at("Nov 17, 11pm (UTC)")).toBe(RESET);
+    expect(at("Nov 17, 6pm (America/New_York)")).toBe(RESET);
+    expect(at("Oct 17 at 1:59pm (America/New_York)", Date.UTC(2026, 9, 17) / 1000)).toBe(
+      Date.UTC(2026, 9, 17, 17, 59) / 1000,
+    );
+    expect(at("Nov 15, 12am (UTC)")).toBe(Date.UTC(2026, 10, 15) / 1000);
+    expect(at("Nov 15, 12:30pm (UTC)")).toBe(Date.UTC(2026, 10, 15, 12, 30) / 1000);
+  });
+
+  test("takes the year from the text, or the first date after the reading", () => {
+    const eve = Date.UTC(2026, 11, 31, 20) / 1000;
+    expect(at("Jan 2, 2027, 11pm (UTC)", eve)).toBe(Date.UTC(2027, 0, 2, 23) / 1000);
+    expect(at("Jan 2, 11pm (UTC)", eve)).toBe(Date.UTC(2027, 0, 2, 23) / 1000);
+    // Already 2027 in UTC, still Dec 31 in New York.
+    expect(at("Dec 31, 11pm (America/New_York)", Date.UTC(2027, 0, 1, 2) / 1000)).toBe(Date.UTC(2027, 0, 1, 4) / 1000);
+  });
+
+  test("gives up on any other wording, and prefers the statusline's number", () => {
+    for (const s of ["in 3 hours", "11pm (UTC)", "Nov 17, 23:00 (UTC)", "Nov 17, 11pm", "Nov 17, 11pm (Mars/Base)"])
+      expect(at(s)).toBeUndefined();
+    expect(resetAt({ usedPercentage: 1 }, SEEN)).toBeUndefined();
+    expect(resetAt({ usedPercentage: 1, resetsAt: 5, resets: "Nov 17, 11pm (UTC)" }, SEEN)).toBe(5);
+  });
+});
+
+describe("limitOf", () => {
+  const f: Failure = { error: "rate_limit", at: SEEN };
+  const line = (u: Partial<Usage>): Usage => ({ at: SEEN, source: "statusline", ...u });
+  const w = (usedPercentage: number, resetsAt: number) => ({ usedPercentage, resetsAt });
+  const fable = { Fable: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" } };
+
+  test("without a cache, or with one that says nothing, a marker lasts five hours", () => {
+    const five = { until: SEEN + 5 * HOUR };
+    expect(limitOf(f, undefined)).toEqual(five);
+    expect(limitOf(f, line({}))).toEqual(five);
+    expect(limitOf(f, line({ sevenDay: w(95, RESET) }))).toEqual(five);
+    expect(limitOf(f, line({ sevenDay: { usedPercentage: 100, resets: "on Tuesday" } }))).toEqual(five);
+  });
+
+  test("a full window the marker fell in lasts until it resets, from either source", () => {
+    expect(limitOf(f, line({ fiveHour: w(100, SEEN + HOUR), sevenDay: w(60, RESET) })).until).toBe(SEEN + HOUR);
+    expect(limitOf(f, line({ fiveHour: w(100, SEEN + HOUR), sevenDay: w(100, RESET) })).until).toBe(RESET);
+    expect(
+      limitOf(
+        { ...f, error: "billing_error" },
+        line({ sevenDay: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" } }),
+      ).until,
+    ).toBe(RESET);
+    // Not full when the cache was written, so it may have filled since: its reset still ends the marker.
+    expect(limitOf(f, line({ at: SEEN - HOUR, fiveHour: w(80, SEEN + HOUR) })).until).toBe(SEEN + HOUR);
+  });
+
+  test("a cache older than the marker, whose windows had already reset, says nothing about it", () => {
+    const old = line({ at: SEEN - 8 * 24 * HOUR, fiveHour: w(100, SEEN - HOUR), sevenDay: w(100, SEEN - 60) });
+    expect(limitOf(f, old)).toEqual({ until: SEEN + 5 * HOUR });
+  });
+
+  test("a cache refreshed after the reset ends the marker, though its resetsAt is ahead", () => {
+    const now = SEEN + 2 * HOUR;
+    const next = line({ at: now, fiveHour: w(3, now - 60 + 5 * HOUR), sevenDay: w(70, RESET) });
+    expect(limitOf(f, next).until).toBe(now - 60);
+    const week = line({ at: now, fiveHour: w(3, SEEN + 4 * HOUR), sevenDay: w(1, SEEN + HOUR + 7 * 24 * HOUR) });
+    expect(limitOf(f, week).until).toBe(SEEN + HOUR);
+  });
+
+  test("names the model when only its week is full, until that resets", () => {
+    const u: Usage = {
+      sevenDay: { usedPercentage: 68, resets: "Nov 17, 11pm (UTC)" },
+      models: { ...fable, "Sonnet only": { usedPercentage: 20, resets: "Nov 17, 11pm (UTC)" } },
+      at: SEEN + HOUR,
+      source: "usage",
+    };
+    expect(limitOf(f, u)).toMatchObject({ until: RESET, model: "Fable" });
+    expect(limitOf(f, u).resets).toMatch(/^Nov 1[78], \d+:\d\d [AP]M \S+$/);
+    expect(limitOf(f, { ...u, at: SEEN - HOUR }).model).toBe("Fable");
+    const both = { ...fable, "Sonnet only": { usedPercentage: 100, resets: "Nov 16, 11pm (UTC)" } };
+    expect(limitOf(f, { ...u, models: both })).toMatchObject({ until: RESET, model: "Fable, Sonnet" });
+    // A reset it cannot read is shown as Claude Code wrote it, for five hours.
+    const odd = { Fable: { usedPercentage: 100, resets: "on Tuesday" } };
+    expect(limitOf(f, { ...u, models: odd })).toEqual({ until: SEEN + 5 * HOUR, model: "Fable", resets: "on Tuesday" });
+  });
+
+  test("blames the whole account when a window is full, the error is billing or the cache is too old to tell", () => {
+    const u = line({ sevenDay: w(68, RESET), models: fable });
+    expect(limitOf(f, { ...u, sevenDay: w(100, RESET) })).toEqual({ until: RESET });
+    expect(limitOf({ ...f, error: "billing_error" }, u).model).toBeUndefined();
+    expect(limitOf(f, { ...u, at: SEEN - 6 * HOUR }).model).toBeUndefined();
+    // A five-hour window that was full but ended before the marker does not hide the model.
+    expect(limitOf(f, { ...u, at: SEEN - HOUR, fiveHour: w(100, SEEN - 60) }).model).toBe("Fable");
+    // The model's week began after the marker: a new limit, not the one the marker saw.
+    const next = { Fable: w(100, SEEN + HOUR + 7 * 24 * HOUR) };
+    expect(limitOf(f, { ...u, at: SEEN + 2 * HOUR, models: next }).model).toBeUndefined();
+  });
 });
 
 describe("formatUsageTable", () => {
@@ -158,7 +302,7 @@ describe("formatUsageTable", () => {
       now,
     );
     expect(lines[0]).toMatch(/^PROFILE\s+5H\s+RESETS\s+7D\s+RESETS\s+SEEN$/);
-    expect(lines[1]).toMatch(/^default\s+2%\s+Oct 17 at 1:59pm\s+2%\s+Oct 23 at 10:59pm\s+now$/);
+    expect(lines[1]).toMatch(/^default\s+2%\s+Oct 1[78], \d+:59 [AP]M \S+\s+2%\s+Oct 2[34], \d+:59 [AP]M \S+\s+now$/);
     expect(lines[2]).toMatch(/^work\s+-\s+-\s+41%\s+-\s+10 min ago \(statusline\)$/);
     expect(lines[3]).toMatch(/^api\s+-\s+-\s+-\s+-\s+never$/);
   });

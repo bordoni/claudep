@@ -1264,9 +1264,9 @@ describe("usage", () => {
     using h = fakeHome();
     await runCli(["init", "work", "--no-login"], { home: h.home });
     const log = join(h.home, "claude.log");
-    const r = await runCli(["usage"], { home: h.home, env: { FAKE_CLAUDE_LOG: log } });
+    const r = await runCli(["usage"], { home: h.home, env: { FAKE_CLAUDE_LOG: log, TZ: "UTC" } });
     expect(r.exitCode).toBe(0);
-    expect(r.stdout).toMatch(/^default\s+12%\s+Oct 17 at 1:59pm\s+34%\s+Oct 23 at 10:59pm\s+now$/m);
+    expect(r.stdout).toMatch(/^default\s+12%\s+Oct 17, 5:59 PM UTC\s+34%\s+Oct 24, 2:59 AM UTC\s+now$/m);
     expect(r.stdout).toMatch(/^work\s+12%/m);
     const calls = readFileSync(log, "utf8")
       .trim()
@@ -2150,6 +2150,89 @@ describe("StopFailure markers", () => {
     expect(other.exitCode).toBe(1);
     const stale = await runCli(["work", "-p", "x"], { home: h.home, env: { FAKE_CLAUDE_EXIT: "1" } });
     expect(stale.exitCode).toBe(1);
+  }, 30_000);
+
+  /** Writes a marker seen `ageS` seconds ago, and the usage cache when given. */
+  function seed(h: { profilesRoot: string }, error: string, ageS: number, usage?: object): void {
+    mkdirSync(join(h.profilesRoot, ".health"), { recursive: true });
+    writeFileSync(marker(h, "work"), `${error} \n`);
+    const at = new Date(Date.now() - ageS * 1000);
+    utimesSync(marker(h, "work"), at, at);
+    if (!usage) return;
+    mkdirSync(join(h.profilesRoot, ".usage"), { recursive: true });
+    writeFileSync(join(h.profilesRoot, ".usage", "work.json"), JSON.stringify(usage));
+  }
+
+  /** What list, status, list --json and doctor say about work, with New York's clock. */
+  async function shown(home: string): Promise<string[]> {
+    const env = { TZ: "America/New_York" };
+    const calls = [["list"], ["status", "work"], ["list", "--json"], ["doctor", "work"]];
+    return Promise.all(calls.map(async (args) => (await runCli(args, { home, env })).stdout));
+  }
+
+  test("a limit stops showing five hours after it was seen; a login error does not", async () => {
+    using h = fakeHome();
+    await runCli(["init", "work", "--no-login"], { home: h.home });
+    seed(h, "rate_limit", 4 * 3600);
+    for (const out of await shown(h.home)) expect(out).toContain("rate_limit");
+    for (const error of ["rate_limit", "billing_error"]) {
+      seed(h, error, 5 * 3600 + 60);
+      for (const out of await shown(h.home)) expect(out).not.toContain(error);
+    }
+    seed(h, "authentication_failed", 30 * 86_400);
+    for (const out of await shown(h.home)) expect(out).toContain("authentication_failed");
+  }, 60_000);
+
+  test("a limit in a full week shows past five hours and stops when the week has reset", async () => {
+    using h = fakeHome();
+    await runCli(["init", "work", "--no-login"], { home: h.home });
+    const now = Math.floor(Date.now() / 1000);
+    const cache = (resetsAt: number) => ({
+      at: now - 86_400,
+      source: "statusline",
+      sevenDay: { usedPercentage: 100, resetsAt },
+    });
+    seed(h, "rate_limit", 86_400, cache(now + 3600));
+    for (const out of await shown(h.home)) expect(out).toContain("rate_limit");
+    seed(h, "rate_limit", 86_400, cache(now - 60));
+    for (const out of await shown(h.home)) expect(out).not.toContain("rate_limit");
+  }, 60_000);
+
+  test("one full model is named with its reset, and every time carries its zone", async () => {
+    using h = fakeHome();
+    await runCli(["init", "work", "--no-login"], { home: h.home });
+    const now = Math.floor(Date.now() / 1000);
+    seed(h, "rate_limit", 86_400, {
+      at: now - 80_000,
+      source: "usage",
+      sevenDay: { usedPercentage: 68, resetsAt: now + 86_400 },
+      models: { Fable: { usedPercentage: 100, resetsAt: now + 86_400 } },
+    });
+    const [list, status, json, doctor] = await shown(h.home);
+    const time = "[A-Z][a-z]{2} \\d+, \\d+:\\d\\d [AP]M E[SD]T";
+    const note = new RegExp(`work: Fable limit until ${time} \\(rate_limit, seen ${time}\\)`);
+    for (const out of [list, status, doctor]) {
+      expect(out).toMatch(note);
+      expect(out).not.toContain("hit a limit");
+    }
+    const row = JSON.parse(json as string).find((r: { name: string }) => r.name === "work");
+    expect(row.failure).toEqual({ error: "rate_limit", at: now - 86_400, model: "Fable" });
+  }, 60_000);
+
+  test("a run that hits a limit still exits 75 when the cache says its window is over", async () => {
+    using h = fakeHome();
+    await runCli(["init", "work", "--no-login"], { home: h.home });
+    const now = Math.floor(Date.now() / 1000);
+    // The cache's next window opens two seconds in, which ends the marker for list but not for the run.
+    seed(h, "rate_limit", 86_400, {
+      at: now,
+      source: "statusline",
+      fiveHour: { usedPercentage: 1, resetsAt: now + 2 + 5 * 3600 },
+    });
+    const env = { FAKE_CLAUDE_EXIT: "1", FAKE_CLAUDE_STOP_FAILURE: "rate_limit" };
+    const r = await runCli(["work", "-p", "x"], { home: h.home, env });
+    expect(r.exitCode).toBe(75);
+    expect(r.stderr).toContain("work hit a limit: rate_limit");
   }, 30_000);
 });
 
