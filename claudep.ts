@@ -3505,7 +3505,7 @@ export function limitOf(
   let until = f.at + FIVE_HOURS;
   if (!u) return { until };
   let full = 0;
-  let accountFull = false;
+  let undated = false;
   for (const [w, length] of [
     [u.fiveHour, FIVE_HOURS],
     [u.sevenDay, WEEK],
@@ -3515,13 +3515,17 @@ export function limitOf(
     if (end !== undefined && end <= f.at) continue;
     if (end !== undefined && end - length > f.at) until = Math.min(until, end - length);
     else if (w.usedPercentage >= 100) {
-      accountFull = true;
-      full = Math.max(full, end ?? 0);
+      if (end === undefined) undated = true;
+      else full = Math.max(full, end);
     } else if (end !== undefined && length === FIVE_HOURS) until = Math.min(until, end);
   }
-  if (full) return { until: full };
+  // A full window whose reset cannot be read counts for the whole five hours.
+  if (undated) return { until: Math.max(full, f.at + FIVE_HOURS) };
+  if (full) until = full;
+  // Once the account's window has reset, a model can still be full.
+  if (full > now) return { until };
   // Account numbers from more than five hours before the marker say nothing about it.
-  if (f.error !== "rate_limit" || accountFull || u.at < f.at - FIVE_HOURS) return { until };
+  if (f.error !== "rate_limit" || u.at < f.at - FIVE_HOURS) return { until };
   const models = Object.entries(u.models ?? {})
     .map(([name, w]) => ({ name: name.replace(/ only$/, ""), w, end: resetAt(w, u.at) }))
     .filter(({ w, end }) => w.usedPercentage >= 100 && (end === undefined || (end > f.at && end - WEEK <= f.at)))
@@ -3724,13 +3728,15 @@ export function resetAt(w: UsageWindow, seen: number): number | undefined {
     Date.parse(`${new Date(ms).toLocaleString("sv-SE", { timeZone: m[6] }).replace(" ", "T")}Z`) - ms;
   const year = new Date(seen * 1000).getUTCFullYear();
   for (const y of m[2] ? [Number(m[2])] : [year - 1, year, year + 1]) {
-    // The wall clock read as UTC, then moved by the zone's offset. The second look is for
-    // a reset near a daylight-saving change, where the first guess is on its other side.
+    // The wall clock read as UTC, then moved by the zone's offset. The offsets a day before and
+    // after cover a reset near a daylight-saving change, and both fit in the hour that repeats.
     const wall = Date.parse(`${m[1]}, ${y} ${(Number(m[3]) % 12) + (m[5] === "p" ? 12 : 0)}:${m[4] ?? "00"} UTC`);
     try {
-      const at = (wall - offset(wall - offset(wall))) / 1000;
-      // The text drops the seconds, so a reset in the same minute still counts.
-      if (at > seen - 60) return at;
+      for (const near of [wall - 86_400_000, wall + 86_400_000]) {
+        const at = wall - offset(near);
+        // The text drops the seconds, so a reset in the same minute still counts.
+        if (at + offset(at) === wall && (m[2] || at / 1000 > seen - 60)) return at / 1000;
+      }
     } catch {
       return undefined;
     }

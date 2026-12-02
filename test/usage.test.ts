@@ -211,6 +211,9 @@ describe("resetAt", () => {
     expect(at("Mar 8, 3am (America/New_York)", utc(2, 7, 0))).toBe(utc(2, 8, 7));
     expect(at("Mar 8, 1am (America/New_York)", utc(2, 7, 0))).toBe(utc(2, 8, 6));
     expect(at("Nov 1, 3am (America/New_York)", utc(9, 31, 0))).toBe(utc(10, 1, 8));
+    // 1:30 comes twice on Nov 1: the next one after the reading.
+    expect(at("Nov 1, 1:30am (America/New_York)", utc(10, 1, 5))).toBe(utc(10, 1, 5) + 1800);
+    expect(at("Nov 1, 1:30am (America/New_York)", utc(10, 1, 5) + 2700)).toBe(utc(10, 1, 6) + 1800);
     expect(at("Oct 3, 11pm (Australia/Sydney)", utc(9, 2, 0))).toBe(utc(9, 3, 13));
   });
 
@@ -261,7 +264,9 @@ describe("limitOf", () => {
     expect(limit(f, undefined)).toEqual(five);
     expect(limit(f, line({}))).toEqual(five);
     expect(limit(f, line({ sevenDay: w(95, RESET) }))).toEqual(five);
-    expect(limit(f, line({ sevenDay: { usedPercentage: 100, resets: "on Tuesday" } }))).toEqual(five);
+    const undated = { usedPercentage: 100, resets: "on Tuesday" };
+    expect(limit(f, line({ sevenDay: undated }))).toEqual(five);
+    expect(limit(f, line({ fiveHour: w(100, SEEN + HOUR), sevenDay: undated, models: fable }))).toEqual(five);
   });
 
   test("a full window the marker fell in lasts until it resets, from either source", () => {
@@ -311,6 +316,11 @@ describe("limitOf", () => {
   test("blames the whole account when a window is full, the error is billing or the cache is too old to tell", () => {
     const u = line({ sevenDay: w(68, RESET), models: fable });
     expect(limit(f, { ...u, sevenDay: w(100, RESET) })).toEqual({ until: RESET });
+    // A full five-hour window comes first. Once it has reset, the model is what is left.
+    const both = { ...u, fiveHour: w(100, SEEN + HOUR) };
+    expect(limit(f, both)).toEqual({ until: SEEN + HOUR });
+    expect(limit(f, both, SEEN + HOUR)).toMatchObject({ until: RESET, model: "Fable" });
+    expect(limit(f, { ...both, models: {} }, SEEN + HOUR)).toEqual({ until: SEEN + HOUR });
     expect(limit({ ...f, error: "billing_error" }, u).model).toBeUndefined();
     expect(limit(f, { ...u, at: SEEN - 6 * HOUR }).model).toBeUndefined();
     // A five-hour window that was full but ended before the marker does not hide the model.
