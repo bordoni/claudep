@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 - `claudep list` and `status` name the model when a `rate_limit` marker is about one model only, as in `work: Fable limit until Nov 17, 6:00 PM EST`. That takes a usage cache in which the model's week is full and the account's windows are not. `--json` adds `model` to `failure`, and `doctor` prints the same line.
 - Times in `claudep list`, `status`, `doctor` and `usage` carry their zone, as in `Nov 13, 8:28 PM EST`, and follow `TZ`.
-- `claudep statusline` keeps the per-model windows an earlier `claudep usage` saw until they reset. It used to drop them from `~/.claudep/.usage/<name>.json`.
+- `claudep statusline` keeps the per-model windows an earlier `claudep usage` saw until five hours after they reset. It used to drop them from `~/.claudep/.usage/<name>.json`. It also rewrites that file once an hour when the numbers have not changed.
 
 ### Fixed
 

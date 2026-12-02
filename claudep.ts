@@ -3529,12 +3529,13 @@ export function limitOf(
   const models = Object.entries(u.models ?? {})
     .map(([name, w]) => ({ name: name.replace(/ only$/, ""), w, end: resetAt(w, u.at) }))
     .filter(({ w, end }) => w.usedPercentage >= 100 && (end === undefined || (end > f.at && end - WEEK <= f.at)))
-    .sort((a, b) => (b.end ?? 0) - (a.end ?? 0));
+    .map((m) => ({ ...m, until: m.end ?? f.at + FIVE_HOURS }))
+    .sort((a, b) => b.until - a.until);
   const last = models[0];
   if (!last) return { until };
   const resets = last.end === undefined ? last.w.resets : timeText(last.end);
-  const open = models.filter((m) => m.end === undefined || m.end > now);
-  return { until: last.end ?? until, model: open.map((m) => m.name).join(", "), ...(resets ? { resets } : {}) };
+  const open = models.filter((m) => m.until > now);
+  return { until: last.until, model: open.map((m) => m.name).join(", "), ...(resets ? { resets } : {}) };
 }
 
 /** The marker as list, status and doctor show it: a login error until it is
@@ -3719,7 +3720,7 @@ export function parseUsageOutput(out: string, now: number): Usage | undefined {
  *  the first after `seen`, when the window was read. */
 export function resetAt(w: UsageWindow, seen: number): number | undefined {
   if (w.resetsAt !== undefined) return w.resetsAt;
-  const m = /^([A-Z][a-z]{2} \d{1,2})(?:, (\d{4}))?(?:,| at) (\d{1,2})(?::(\d{2}))?([ap])m \(([^)]+)\)$/.exec(
+  const m = /^([A-Z][a-z]{2} \d{1,2})(?:, (\d{4}))?(?:,| at) (1[0-2]|[1-9])(?::(\d{2}))?([ap])m \(([^)]+)\)$/.exec(
     w.resets ?? "",
   );
   if (!m) return undefined;
@@ -3841,18 +3842,21 @@ async function cmdUsage(L: Layout, args: string[]): Promise<void> {
 }
 
 /** Writes the cache. The statusline runs on every render, so it writes only when
- *  the windows changed or a model's has reset; its input has no per-model windows,
- *  so it keeps the ones `/usage` reported until they reset. */
+ *  the windows changed, or once an hour so `at` stays near when they were seen. Its
+ *  input has no per-model windows, so it keeps the ones `/usage` reported, with their
+ *  reset as a number, until no marker from before the reset can still show. */
 export function writeUsageCache(L: Layout, name: string, u: Usage, old: Usage | undefined): boolean {
   const same = (a?: UsageWindow, b?: UsageWindow) =>
     a?.usedPercentage === b?.usedPercentage && a?.resetsAt === b?.resetsAt && a?.resets === b?.resets;
   if (u.source === "statusline") {
-    const known = Object.entries(old?.models ?? {});
-    const models = known.filter(([, w]) => (resetAt(w, old?.at ?? u.at) ?? 0) > u.at);
-    const kept = models.length === known.length;
-    if (kept && old?.source === u.source && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay))
-      return false;
-    if (models.length) u = { ...u, models: Object.fromEntries(models) };
+    const recent = old?.source === u.source && u.at - old.at < 3600;
+    if (recent && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay)) return false;
+    const models: Record<string, UsageWindow> = {};
+    for (const [name, w] of Object.entries(old?.models ?? {})) {
+      const resetsAt = resetAt(w, old?.at ?? u.at);
+      if (resetsAt !== undefined && resetsAt + FIVE_HOURS > u.at) models[name] = { ...w, resetsAt };
+    }
+    if (Object.keys(models).length) u = { ...u, models };
   }
   const file = usageCachePath(L, name);
   mkdirSync(pathApi(L.platform).dirname(file), { recursive: true });

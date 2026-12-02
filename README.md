@@ -218,7 +218,7 @@ input=$(cat)
 segment=$(printf '%s' "$input" | claudep statusline)
 ```
 
-It starts bun on every render, about 30 ms here, and writes `~/.claudep/.usage/<name>.json` only when the numbers change. The statusline has no per-model numbers, so the ones `claudep usage` saw stay in that file until they reset. API-key, Bedrock and Vertex sessions get no `rate_limits`, so the segment is just the name.
+It starts bun on every render, about 30 ms here, and writes `~/.claudep/.usage/<name>.json` only when the numbers change or the file is an hour old. The statusline has no per-model numbers, so the ones `claudep usage` saw stay in that file until five hours after they reset. API-key, Bedrock and Vertex sessions get no `rate_limits`, so the segment is just the name.
 
 ## Usage limits per profile
 
@@ -298,7 +298,7 @@ Every `claudep <name>`, `run`, `handoff` and alias command adds StopFailure hook
 
 - a print-mode run that recorded a login error exits 77, and a limit 75, instead of claude's 1, with the error and the login command on stderr;
 - after a login error, `claudep list` and `status` show `needs login` with when it was seen, and `doctor` fails the profile with the login command; after a limit they print `hit a limit` and `doctor` notes it. When the last usage numbers show one model's week full and the account's windows not, they say `Fable limit until Nov 17, 6:00 PM EST` instead. `--json` adds `failure: {error, at}` for both, with `model` in that last case;
-- a limit stops showing when it is over: when the window that was full in the last usage numbers resets, or five hours after it was seen when they do not say. Run `claudep usage` after a limit to give `list` fresh numbers. A login error shows until it is cleared;
+- a limit stops showing when it is over: when the window that was full in the last usage numbers resets, or five hours after it was seen when they do not say. It goes sooner when the five-hour window resets first, or when newer numbers show the window has already reset. Run `claudep usage` after a limit to give `list` fresh numbers. A login error shows until it is cleared;
 - the marker clears when a later print-mode run or `claudep <name> auth login` exits 0, and when the profile is removed. Other clean exits, `auth status` included, leave it, and so does an interactive session that ends cleanly after recording it.
 
 `claude auth status` reports a login whose refresh token has stopped working as logged in, so the marker is the only place that failure shows. Passing your own `--settings` leaves the hooks out. Plain `claude` records nothing. The hooks need a POSIX shell, which Claude Code uses on Windows through Git Bash; that path has not been checked on Windows yet.

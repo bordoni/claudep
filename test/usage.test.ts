@@ -164,25 +164,30 @@ describe("the usage cache", () => {
     expect(await readUsageCache(L, "work")).toEqual(full);
   });
 
-  test("the statusline keeps the model windows /usage reported until they reset", async () => {
+  test("the statusline keeps the model windows /usage reported until five hours after they reset", async () => {
     using h = fakeHome();
     const L = layout({ HOME: h.home, USERPROFILE: h.home });
+    const fable = { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" };
     const old: Usage = {
-      models: {
-        Fable: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" },
-        Gone: { usedPercentage: 100, resets: "Nov 14, 5am (UTC)" },
-        Odd: { usedPercentage: 100, resets: "on Tuesday" },
-      },
+      models: { Fable: fable, Odd: { usedPercentage: 100, resets: "on Tuesday" } },
       at: SEEN,
       source: "usage",
     };
-    const u: Usage = { fiveHour: { usedPercentage: 10, resetsAt: SEEN + 9000 }, at: SEEN + 3600, source: "statusline" };
-    writeUsageCache(L, "work", u, old);
-    const read = await readUsageCache(L, "work");
-    expect(read?.models).toEqual({ Fable: { usedPercentage: 100, resets: "Nov 17, 11pm (UTC)" } });
-    // The same numbers are not written again until the model's window has reset.
-    expect(writeUsageCache(L, "work", { ...u, at: RESET - 1 }, read)).toBe(false);
-    expect(writeUsageCache(L, "work", { ...u, at: RESET + 1 }, read)).toBe(true);
+    const u: Usage = { sevenDay: { usedPercentage: 10, resetsAt: RESET + 9000 }, at: SEEN + 60, source: "statusline" };
+    const render = async (at: number) => writeUsageCache(L, "work", { ...u, at }, await readUsageCache(L, "work"));
+    writeUsageCache(L, "work", old, undefined);
+    expect(await render(SEEN + 60)).toBe(true);
+    const kept = { Fable: { ...fable, resetsAt: RESET } };
+    expect((await readUsageCache(L, "work"))?.models).toEqual(kept);
+    // The same numbers are written again only once the last write is an hour old.
+    expect(await render(SEEN + HOUR)).toBe(false);
+    expect(await render(SEEN + HOUR + 60)).toBe(true);
+    // A marker from an hour before Fable's reset stays over while a generic limit could still show.
+    const f: Failure = { error: "rate_limit", at: RESET - HOUR };
+    await render(RESET + HOUR);
+    expect(limitOf(f, await readUsageCache(L, "work"), RESET + HOUR).until).toBe(RESET);
+    expect((await readUsageCache(L, "work"))?.models).toEqual(kept);
+    await render(RESET + 5 * HOUR);
     expect((await readUsageCache(L, "work"))?.models).toBeUndefined();
   });
 });
@@ -226,7 +231,14 @@ describe("resetAt", () => {
   });
 
   test("gives up on any other wording, and prefers the statusline's number", () => {
-    for (const s of ["in 3 hours", "11pm (UTC)", "Nov 17, 23:00 (UTC)", "Nov 17, 11pm", "Nov 17, 11pm (Mars/Base)"])
+    for (const s of [
+      "in 3 hours",
+      "11pm (UTC)",
+      "Nov 17, 23:00 (UTC)",
+      "Nov 17, 13pm (UTC)",
+      "Nov 17, 11pm",
+      "Nov 17, 11pm (Mars/Base)",
+    ])
       expect(at(s)).toBeUndefined();
     expect(resetAt({ usedPercentage: 1 }, SEEN)).toBeUndefined();
     expect(resetAt({ usedPercentage: 1, resetsAt: 5, resets: "Nov 17, 11pm (UTC)" }, SEEN)).toBe(5);
@@ -310,7 +322,14 @@ describe("limitOf", () => {
     expect(limit(f, { ...u, models: both }, RESET).until).toBe(RESET);
     // A reset it cannot read is shown as Claude Code wrote it, for five hours.
     const odd = { Fable: { usedPercentage: 100, resets: "on Tuesday" } };
-    expect(limit(f, { ...u, models: odd })).toEqual({ until: SEEN + 5 * HOUR, model: "Fable", resets: "on Tuesday" });
+    const undated = { until: SEEN + 5 * HOUR, model: "Fable", resets: "on Tuesday" };
+    expect(limit(f, { ...u, models: odd })).toEqual(undated);
+    // Neither the account's five-hour window nor another model's reset shortens or stretches that.
+    expect(limit(f, { ...u, fiveHour: w(20, SEEN + HOUR), models: odd })).toEqual(undated);
+    const soon = { ...odd, Opus: w(100, SEEN + HOUR) };
+    expect(limit(f, { ...u, models: soon }, SEEN + 2 * HOUR)).toEqual(undated);
+    const late = { ...odd, Opus: w(100, RESET) };
+    expect(limit(f, { ...u, models: late }, SEEN + 6 * HOUR)).toMatchObject({ until: RESET, model: "Opus" });
   });
 
   test("blames the whole account when a window is full, the error is billing or the cache is too old to tell", () => {
