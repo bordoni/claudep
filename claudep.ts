@@ -3075,7 +3075,7 @@ async function collectRows(L: Layout, names: string[], live: boolean): Promise<{
   const rows = await Promise.all(
     names.map(async (name) => {
       const dir = name === "default" ? L.base : profileDir(L, name);
-      const failure = await shownFailure(L, name);
+      const failure = await shownFailure(L, name, Date.now() / 1000);
       return {
         name,
         dir,
@@ -3497,7 +3497,11 @@ const WEEK = 7 * 86_400;
  *  began later, which means the limit has reset since. A window that is not
  *  full can have filled after the cache was written, so without a full one the
  *  marker lasts five hours at most. */
-export function limitOf(f: Failure, u: Usage | undefined): { until: number; model?: string; resets?: string } {
+export function limitOf(
+  f: Failure,
+  u: Usage | undefined,
+  now: number,
+): { until: number; model?: string; resets?: string } {
   let until = f.at + FIVE_HOURS;
   if (!u) return { until };
   let full = 0;
@@ -3509,11 +3513,11 @@ export function limitOf(f: Failure, u: Usage | undefined): { until: number; mode
     if (!w) continue;
     const end = resetAt(w, u.at);
     if (end !== undefined && end <= f.at) continue;
-    if (w.usedPercentage >= 100) accountFull = true;
-    if (end === undefined) continue;
-    if (end - length > f.at) until = Math.min(until, end - length);
-    else if (w.usedPercentage >= 100) full = Math.max(full, end);
-    else if (length === FIVE_HOURS) until = Math.min(until, end);
+    if (end !== undefined && end - length > f.at) until = Math.min(until, end - length);
+    else if (w.usedPercentage >= 100) {
+      accountFull = true;
+      full = Math.max(full, end ?? 0);
+    } else if (end !== undefined && length === FIVE_HOURS) until = Math.min(until, end);
   }
   if (full) return { until: full };
   // Account numbers from more than five hours before the marker say nothing about it.
@@ -3525,16 +3529,17 @@ export function limitOf(f: Failure, u: Usage | undefined): { until: number; mode
   const last = models[0];
   if (!last) return { until };
   const resets = last.end === undefined ? last.w.resets : timeText(last.end);
-  return { until: last.end ?? until, model: models.map((m) => m.name).join(", "), ...(resets ? { resets } : {}) };
+  const open = models.filter((m) => m.end === undefined || m.end > now);
+  return { until: last.end ?? until, model: open.map((m) => m.name).join(", "), ...(resets ? { resets } : {}) };
 }
 
 /** The marker as list, status and doctor show it: a login error until it is
  *  cleared, a limit until it is over. */
-async function shownFailure(L: Layout, name: string): Promise<Failure | undefined> {
+export async function shownFailure(L: Layout, name: string, now: number): Promise<Failure | undefined> {
   const f = readFailure(L, name);
   if (!f || failureKind(f.error) !== "limit") return f;
-  const { until, ...which } = limitOf(f, await readUsageCache(L, name));
-  return Date.now() / 1000 < until ? { ...f, ...which } : undefined;
+  const { until, ...which } = limitOf(f, await readUsageCache(L, name), now);
+  return now < until ? { ...f, ...which } : undefined;
 }
 
 export function failureNote(name: string, f: Failure, login: string): string {
@@ -3714,13 +3719,16 @@ export function resetAt(w: UsageWindow, seen: number): number | undefined {
     w.resets ?? "",
   );
   if (!m) return undefined;
+  /** How far the zone's clock is ahead of UTC at `ms`. */
+  const offset = (ms: number) =>
+    Date.parse(`${new Date(ms).toLocaleString("sv-SE", { timeZone: m[6] }).replace(" ", "T")}Z`) - ms;
   const year = new Date(seen * 1000).getUTCFullYear();
   for (const y of m[2] ? [Number(m[2])] : [year - 1, year, year + 1]) {
-    // The wall clock read as UTC, then moved by the zone's offset at that moment.
+    // The wall clock read as UTC, then moved by the zone's offset. The second look is for
+    // a reset near a daylight-saving change, where the first guess is on its other side.
     const wall = Date.parse(`${m[1]}, ${y} ${(Number(m[3]) % 12) + (m[5] === "p" ? 12 : 0)}:${m[4] ?? "00"} UTC`);
     try {
-      const there = new Date(wall).toLocaleString("sv-SE", { timeZone: m[6] });
-      const at = (2 * wall - Date.parse(`${there.replace(" ", "T")}Z`)) / 1000;
+      const at = (wall - offset(wall - offset(wall))) / 1000;
       // The text drops the seconds, so a reset in the same minute still counts.
       if (at > seen - 60) return at;
     } catch {
@@ -3827,14 +3835,17 @@ async function cmdUsage(L: Layout, args: string[]): Promise<void> {
 }
 
 /** Writes the cache. The statusline runs on every render, so it writes only when
- *  the windows changed; its input has no per-model windows, so it keeps the ones
- *  `/usage` reported until they reset. */
+ *  the windows changed or a model's has reset; its input has no per-model windows,
+ *  so it keeps the ones `/usage` reported until they reset. */
 export function writeUsageCache(L: Layout, name: string, u: Usage, old: Usage | undefined): boolean {
   const same = (a?: UsageWindow, b?: UsageWindow) =>
     a?.usedPercentage === b?.usedPercentage && a?.resetsAt === b?.resetsAt && a?.resets === b?.resets;
   if (u.source === "statusline") {
-    if (old?.source === u.source && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay)) return false;
-    const models = Object.entries(old?.models ?? {}).filter(([, w]) => (resetAt(w, old?.at ?? u.at) ?? 0) > u.at);
+    const known = Object.entries(old?.models ?? {});
+    const models = known.filter(([, w]) => (resetAt(w, old?.at ?? u.at) ?? 0) > u.at);
+    const kept = models.length === known.length;
+    if (kept && old?.source === u.source && same(old.fiveHour, u.fiveHour) && same(old.sevenDay, u.sevenDay))
+      return false;
     if (models.length) u = { ...u, models: Object.fromEntries(models) };
   }
   const file = usageCachePath(L, name);
@@ -4935,7 +4946,7 @@ async function cmdDoctor(L: Layout, args: string[]): Promise<void> {
       );
     const s = await loginOf(L, dir, ask);
     const login = loginCommand(name, readLoginFlags(dir));
-    const failure = await shownFailure(L, name);
+    const failure = await shownFailure(L, name, Date.now() / 1000);
     if (failure && failureKind(failure.error) === "login")
       report.add("stop-failure", failure.error, "fail", failureNote(name, failure, login), {
         problem: true,
