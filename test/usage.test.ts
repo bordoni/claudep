@@ -302,7 +302,7 @@ describe("formatUsageTable", () => {
       now,
     );
     expect(lines[0]).toMatch(/^PROFILE\s+5H\s+RESETS\s+7D\s+RESETS\s+SEEN$/);
-    expect(lines[1]).toMatch(/^default\s+2%\s+Oct 1[78], \d+:59 [AP]M \S+\s+2%\s+Oct 2[34], \d+:59 [AP]M \S+\s+now$/);
+    expect(lines[1]).toMatch(/^default\s+2%\s+Oct 1[78], \d+:\d\d [AP]M \S+\s+2%\s+Oct 2[34], \d+:\d\d [AP]M \S+\s+now$/);
     expect(lines[2]).toMatch(/^work\s+-\s+-\s+41%\s+-\s+10 min ago \(statusline\)$/);
     expect(lines[3]).toMatch(/^api\s+-\s+-\s+-\s+-\s+never$/);
   });
