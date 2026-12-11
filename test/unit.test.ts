@@ -1633,6 +1633,7 @@ describe("mcp list parsing", () => {
       ["a: https://x/mcp (HTTP) - ! Connected \u00b7 tools fetch failed \u2014 boom", "failed"],
       ["a: https://x/mcp - ! Needs authentication", "needs-auth"],
       ["a: cmd --x - - Not configured", "off"],
+      ["a: cmd --x - - Not checked (folder not trusted; run `claude` here)", "unknown"],
       ["a: cmd - \u2718 Failed to connect \u2014 HTTP 405: <html> - \u2713 Connected", "failed"],
       ["a: cmd - \u23F8 Pending approval (run `claude` to approve)", "off"],
       ["a: cmd - \u2718 Rejected (see disabledMcpjsonServers in settings)", "off"],

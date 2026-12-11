@@ -218,6 +218,15 @@ On 2026-11-13 an interactive session wrote a `rate_limit` marker because Fable w
 - **A model is named only on a `rate_limit`, with no account window full and account numbers at most five hours older than the marker.** Past that a five-hour window that was open when they were read has ended, and they cannot rule the account out. When a full five-hour window resets while a model's week is still full, the line changes from the profile to the model. `billing_error` is about the account's money, whatever a model's window says.
 - **The statusline carries the model windows over.** Its payload has none, so the first render after `claudep usage` used to erase them. A full window stays full until it resets, so keeping it is safe. It stays five hours longer, because without it a marker that ended with the model's reset would come back as a generic limit. The reset is stored as a number, since the text has no year and is only clear next to the time it was read; a window whose reset cannot be read is dropped. Unchanged numbers are written again after an hour, so that `at` does not make a quiet account look unread. A `/usage` reading is now always written. It is one write per command, and `at` is what the marker is compared with.
 
+## 2026-12-11: A plugin's files in a config dir
+
+A Claude Code plugin can keep its own state in the config dir it runs under. On the author's machine one wrote `ponytail-modes/`, `.ponytail-active`, `.ponytail-band` and `.ponytail-statusline-nudged` into the base and into every profile, and `doctor` printed them once for the base and once more for each profile.
+
+- **An unclassified item is named once.** A profile item that the base also has is already on the base line, which says such items stay per profile, so the profile section leaves it out. Only an item no other place explains, one that exists in a profile and not in the base, is still an "unexpected private item".
+- **Not a rule for plugin files.** Nothing marks a file as a plugin's, and listing one plugin's names in `KNOWN_PRIVATE` would put a third party's internals into claudep's own boundary with Claude Code. Private by default is already the right outcome for them.
+- **Not a dot-name rule.** Claude Code 2.1.311's snapshot filter drops every name that starts with `.`, which would have cleared three of the four. That reasoning comes from an unrelated feature, and the fourth name has no dot.
+- **Not `doctor --accept`.** It records a shared item a profile keeps different on purpose. A private item has nothing to differ from, and `~/.claude` holds no claudep file in which to accept one for the base.
+
 ## Not built, on purpose
 
 - **Auto-migration of an existing `~/.claude` login into a named profile.** Would touch the base, which is the one thing claudep promises not to do.

@@ -956,6 +956,12 @@ export const CREDENTIAL_ENV = [
   "ENVIRONMENT_SERVICE_KEY",
   "MCP_CLIENT_SECRET",
   "MCP_XAA_IDP_CLIENT_SECRET",
+  // Found in the 2.1.341 binary (2026-12-11): the first two in its list of auth variables.
+  "AGENT_PROXY_AUTH_TOKEN",
+  "CLAUDE_CODE_SESSION_IDENTITY_TOKEN",
+  "SELF_HOSTED_RUNNER_ENVIRONMENT_SECRET",
+  "SELF_HOSTED_RUNNER_POOL_SECRET",
+  "SHR_GIT_PROXY_TOKEN",
 ] as const;
 
 /** Moves Claude Code's credential store away from the config dir: the Keychain
@@ -4945,7 +4951,10 @@ async function cmdDoctor(L: Layout, args: string[]): Promise<void> {
         `Windows creates symlinks only with Developer Mode on; claudep init ${name} says so when it is off`,
       );
     report.add("shared", "checked", "ok", `${shared.length} shared item(s) checked`);
-    const strays = readdirSync(dir).filter((n) => !sharedNames.has(n) && !isKnownPrivate(n) && !n.endsWith(".md"));
+    // An item the base has too is already on the base line above; say it once, not once per profile.
+    const strays = readdirSync(dir).filter(
+      (n) => !sharedNames.has(n) && !isKnownPrivate(n) && !n.endsWith(".md") && !unclassified.includes(n),
+    );
     if (strays.length) report.add("private", "unexpected", "warn", `unexpected private items: ${strays.join(", ")}`);
     for (const n of staleSharedLinks(L.base, dir, L.platform))
       report.add(
@@ -5236,14 +5245,14 @@ export function cachedMcp(
 const MCP_NAME_RE = /^[A-Za-z0-9][\w.@:/ -]{0,99}$/;
 
 /** One `claude mcp list` line as name and state, from the status after the
- *  first " - " that a status mark follows ("- Not configured" only as itself,
- *  so a lone "-" argument is not taken for one). A line it cannot read is dropped. */
+ *  first " - " that a status mark follows ("- Not configured" and "- Not checked"
+ *  only as themselves, so a lone "-" argument is not taken for one). A line it cannot read is dropped. */
 export function parseMcpLine(line: string): { name: string; state: McpState } | undefined {
   const colon = line.indexOf(": ");
   if (colon <= 0) return undefined;
   const name = line.slice(0, colon);
   if (!MCP_NAME_RE.test(name)) return undefined;
-  const m = /\s-\s(?:([\u2713\u2714!\u2718\u2717\u23F8\u2298])\s(.*)|(-)\s(Not configured.*))$/u.exec(
+  const m = /\s-\s(?:([\u2713\u2714!\u2718\u2717\u23F8\u2298])\s(.*)|(-)\s(Not (?:configured|checked).*))$/u.exec(
     line.slice(colon + 2),
   );
   if (!m) return undefined;
@@ -5253,7 +5262,8 @@ export function parseMcpLine(line: string): { name: string; state: McpState } | 
   if (mark === "\u2713" || mark === "\u2714") state = text.startsWith("Connected") ? "connected" : "unknown";
   else if (mark === "!") state = text.startsWith("Needs authentication") ? "needs-auth" : "failed";
   else if (mark === "\u2718" || mark === "\u2717") state = text.startsWith("Rejected") ? "off" : "failed";
-  else state = "off";
+  // Claude Code 2.1.341 skips a stdio server in a folder it does not trust: "- Not checked (folder not trusted; …)".
+  else state = text.startsWith("Not checked") ? "unknown" : "off";
   return { name, state };
 }
 

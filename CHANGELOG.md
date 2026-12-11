@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- `claudep doctor` names a file that is neither shared nor known-private once, on the base line, when the base has it too. It used to list it again under every profile as an unexpected private item, which a plugin that keeps state in each config dir turned into a warning per profile.
+- `claudep mcp --live` reads the `- Not checked (folder not trusted; …)` status that Claude Code 2.1.341 prints for a stdio server outside a trusted folder, and shows the server as `unknown`. It used to skip the line and report it as not understood.
+- `claudep vars` and `claudep.env` refuse five more credential variables that Claude Code 2.1.341 reads: `AGENT_PROXY_AUTH_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `SELF_HOSTED_RUNNER_ENVIRONMENT_SECRET`, `SELF_HOSTED_RUNNER_POOL_SECRET` and `SHR_GIT_PROXY_TOKEN`.
+
 ## [0.9.2] - 2026-12-02
 
 ### Changed

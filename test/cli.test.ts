@@ -425,6 +425,18 @@ describe("doctor", () => {
     expect(existsSync(join(h.profilesRoot, "smoke", "mystery.json"))).toBe(false);
   });
 
+  test("names an unclassified item the base and a profile share once, on the base line", async () => {
+    using h = fakeHome();
+    writeFileSync(join(h.base, ".plugin-state"), "1");
+    await runCli(["init", "smoke", "--no-login"], { home: h.home });
+    const dir = join(h.profilesRoot, "smoke");
+    writeFileSync(join(dir, ".plugin-state"), "1");
+    writeFileSync(join(dir, "stray.txt"), "");
+    const r = await runCli(["doctor"], { home: h.home });
+    expect(r.stdout).toContain("known-private (they stay per-profile): .plugin-state");
+    expect(r.stdout).toContain("unexpected private items: stray.txt\n");
+  });
+
   test("classifies what Claude Code 2.1.280 writes into the base", async () => {
     using h = fakeHome();
     mkdirSync(join(h.base, "state"));
