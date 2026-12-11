@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-11
+
 ### Fixed
 
 - `claudep doctor` names a file that is neither shared nor known-private once, on the base line, when the base has it too. It used to list it again under every profile as an unexpected private item, which a plugin that keeps state in each config dir turned into a warning per profile.
@@ -246,7 +248,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Keychain isolation per config dir verified against Claude Code 2.1.259: the service name is `Claude Code-credentials-<sha256(dir)[0:8]>`.
 - Test suite with `bun test`, a sandboxed `$HOME`, a fake `claude` and `security` on PATH, and a real-shell test for the hook. CI runs typecheck, lint and tests on macOS and Linux.
 
-[Unreleased]: https://github.com/bordoni/claudep/compare/0.9.2...HEAD
+[Unreleased]: https://github.com/bordoni/claudep/compare/0.9.3...HEAD
+[0.9.3]: https://github.com/bordoni/claudep/compare/0.9.2...0.9.3
 [0.9.2]: https://github.com/bordoni/claudep/compare/0.9.1...0.9.2
 [0.9.1]: https://github.com/bordoni/claudep/compare/0.9.0...0.9.1
 [0.9.0]: https://github.com/bordoni/claudep/compare/0.8.0...0.9.0
