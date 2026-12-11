@@ -66,6 +66,8 @@ iCloud conflict copies such as `settings 2.json` are noise from the author's syn
 
 `routines/` appears in the 2.1.263 binary's list of config-dir subdirectories next to `workflows` and `rules`. By 2.1.280 it is clear what it is: user-authored routine definitions, seeded into sandboxes like `commands/`, with run state kept in `routines/.state/`. Sharing the directory would share that run state across accounts, so it stays in neither list. Revisit if a user asks for routines in every profile; the answer is probably a per-item link that skips `.state/`.
 
+A plugin can write its own state into each config dir it runs in. Those files are neither Claude Code's nor the user's, so they stay unclassified and private, and `doctor` names them on the base line only. On the author's machine in December 2026 one plugin wrote `ponytail-modes/` and three `.ponytail-*` files. Share such a file only if the plugin's own docs say it is per user rather than per account. See `design-decisions.md`, 2026-12-11.
+
 ## Synced skills and plugins inside the shared directories
 
 Since Claude Code 2.1.273 a terminal session copies the skills and plugins enabled on the claude.ai account into `skills/synced/<orgUuid>_<accountUuid>/` and `plugins/synced/<orgUuid>_<accountUuid>/`, with a `manifest.json` and a `.bucket-<same id>` marker. Both parents are shared, and the per-account folder keeps two accounts' copies apart, so nothing is mixed. The switches that turn it off, `syncClaudeAiSkills` and `syncClaudeAiPlugins`, live in the shared `settings.json`. Since 0.7.0 one profile can override them with `claudep settings <name> syncClaudeAiSkills=false`, which `claudep run` passes through `--settings`; plain `claude` still reads only the shared file.
